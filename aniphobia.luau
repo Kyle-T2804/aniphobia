@@ -27,6 +27,7 @@ local tabs = {
     melee = window:AddTab("Melee"),
     visuals = window:AddTab("Visuals"),
     world = window:AddTab("World"),
+    vehicle = window:AddTab("Vehicle"),
     config = window:AddTab("Configs")
 }
 
@@ -38,7 +39,7 @@ local poiteleports = tabs.world:AddRightGroupbox("Location teleport")
 local objectvisuals = tabs.visuals:AddLeftTabbox()
 local placementVisuals = tabs.visuals:AddRightTabbox()
 local lightingGroup = tabs.world:AddLeftGroupbox("World lighting")
-local misc = tabs.world:AddLeftGroupbox("Notifications")
+local misc = tabs.world:AddLeftGroupbox("Miscellaneous")
 
 local lighting = cloneref(game:GetService("Lighting"))
 local runserv = cloneref(game:GetService("RunService"))
@@ -112,7 +113,8 @@ local function addSlider(group, id, info)
     local container = group.Container
     local existing = {}
     for _, child in container:GetChildren() do existing[child] = true end
-    local hint = "Right-click to type a value (" .. info.Min .. " to " .. info.Max .. "). Press Enter to apply."
+    local limits = info.DynamicLimits and "" or (" (" .. info.Min .. " to " .. info.Max .. ")")
+    local hint = "Right-click to type a value" .. limits .. ". Press Enter to apply."
     info.Tooltip = info.Tooltip and (info.Tooltip .. " " .. hint) or hint
     local slider = group:AddSlider(id, info)
     for _, outer in container:GetChildren() do
@@ -182,7 +184,7 @@ local stopAim, stopESP
 
 local walkspeedcon
 local jumppowercon
-local lightingcon
+local stopWorld
 local staffdetectorcon
 local meleeauracon
 
@@ -207,21 +209,7 @@ local oldlighting = {
     ShadowSoftness = lighting.ShadowSoftness
 }
 
-local newlighting = {
-    Ambient = oldlighting.Ambient,
-    OutdoorAmbient = oldlighting.OutdoorAmbient,
-    Brightness = oldlighting.Brightness,
-    ClockTime = oldlighting.ClockTime,
-    FogColor = oldlighting.FogColor,
-    FogStart = oldlighting.FogStart,
-    FogEnd = oldlighting.FogEnd,
-    GlobalShadows = oldlighting.GlobalShadows,
-    ColorShift_Top = oldlighting.ColorShift_Top,
-    ColorShift_Bottom = oldlighting.ColorShift_Bottom,
-    EnvironmentDiffuseScale = oldlighting.EnvironmentDiffuseScale,
-    EnvironmentSpecularScale = oldlighting.EnvironmentSpecularScale,
-    ShadowSoftness = oldlighting.ShadowSoftness
-}
+local newlighting = table.clone(oldlighting)
 
 local pois = { -- idfk what to call them, tried to sort by biome
     Spawn = CFrame.new(5987.57031, 16.5, 1156.05176, 1, 0, 0, 0, 1, 0, 0, 0, 1),
@@ -755,6 +743,328 @@ do
 
 end
 
+-- Vehicle tuning. Only the module belonging to the current seat is active.
+local vehicleEditor = {profiles = {}}
+do
+    local panel = tabs.vehicle:AddLeftGroupbox("Current vehicle")
+    local tuning = tabs.vehicle:AddRightGroupbox("Tuning")
+    local status = panel:AddLabel("Take a seat to tune a vehicle.", true)
+    local rows, bindings, ignored = {}, {}, {"vehicleSection"}
+    local active, enabled, ready, stopped, syncing
+    local section
+    local rowCount = 10
+    local order = {"Drive", "Handling", "Brakes", "Suspension", "Flight", "Surface grip", "Other"}
+    -- Page, display name, upper limit, precision, lower limit.
+    local schema = {
+        MaxSpeed = {"Drive", "Top speed", 500},
+        MaxReverseSpeed = {"Drive", "Reverse speed", 200},
+        MaxGearSpeed = {"Drive", "Gear speed limit", 50, 1},
+        Acceleration = {"Drive", "Acceleration", 200, 2},
+        Torque = {"Drive", "Motor torque", 200000},
+        SteerSpeed = {"Handling", "Steering speed", 500, 1},
+        MaxSteerAngle = {"Handling", "Steering angle", 90, 1},
+        TiltAmount = {"Handling", "Lean amount", 2, 2},
+        Traction = {"Handling", "Traction", 10, 2},
+        SkidThreshold = {"Handling", "Skid threshold", 200, 1},
+        OffRoadEffectsSpeed = {"Handling", "Off-road effect speed", 200, 1},
+        BrakeTorque = {"Brakes", "Brake torque", 200000},
+        BrakeAcceleration = {"Brakes", "Braking force", 1000},
+        HandbrakeTorque = {"Brakes", "Handbrake torque", 250000},
+        HandbrakeAcceleration = {"Brakes", "Handbrake force", 1000},
+        SpringMaxLength = {"Suspension", "Maximum length", 12, 2},
+        SpringMinLength = {"Suspension", "Minimum length", 12, 2},
+        SpringFreeLength = {"Suspension", "Rest length", 12, 2},
+        SpringStiffness = {"Suspension", "Stiffness", 250000},
+        SpringDamping = {"Suspension", "Damping", 30000},
+        SpringMaxForce = {"Suspension", "Max force (0 = unlimited)", 1000000},
+        RotorSpeed = {"Flight", "Rotor speed", 6000, 0, -6000},
+        VerticalAcceleration = {"Flight", "Vertical acceleration", 300, 1},
+        MaxVerticalSpeed = {"Flight", "Vertical speed", 500, 1},
+        HorizontalAcceleration = {"Flight", "Forward acceleration", 500, 1},
+        MaxHorizontalSpeed = {"Flight", "Forward speed", 1000, 1},
+        Drag = {"Flight", "Drag", 200, 2},
+        TurnSpeed = {"Flight", "Turn speed", 360, 1},
+        Tilt = {"Flight", "Tilt", 90, 1},
+    }
+
+    local function currentSeat()
+        local char = localplayer.Character
+        local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+        local vehicle = humanoid and humanoid.SeatPart
+        local folder = workspace:FindFirstChild("Vehicles")
+        if not vehicle or not folder or not vehicle:IsDescendantOf(folder) then return end
+        while vehicle and vehicle.Parent ~= folder do vehicle = vehicle.Parent end
+        if not vehicle then return end
+        local module = vehicle:FindFirstChild("Configuration")
+        return vehicle, module and module:IsA("ModuleScript") and module or nil
+    end
+
+    local function applyField(field, value)
+        if field.curve then
+            if value == 100 then
+                field.curve:SetKeys(field.original)
+            else
+                local factor, keys = value / 100, {}
+                for i, key in field.original do
+                    local scaled = FloatCurveKey.new(key.Time, key.Value * factor, key.Interpolation)
+                    if key.Interpolation == Enum.KeyInterpolationMode.Cubic then
+                        scaled.LeftTangent = key.LeftTangent * factor
+                        scaled.RightTangent = key.RightTangent * factor
+                    end
+                    keys[i] = scaled
+                end
+                field.curve:SetKeys(keys)
+            end
+        elseif value == field.base then
+            field.owner[field.key] = field.original
+        elseif field.id == "SpringMaxForce" and value == 0 then
+            field.owner[field.key] = math.huge
+        else
+            field.owner[field.key] = value
+        end
+        field.value = value
+    end
+
+    local function restore(state)
+        if not state then return end
+        for _, field in state.fields do
+            if field.value ~= field.base then
+                local ok = pcall(applyField, field, field.base)
+                if not ok then warn("Could not restore " .. field.id) end
+            end
+        end
+    end
+
+    local function addField(state, owner, key, id, spec)
+        local value = owner[key]
+        local field = {id = id, key = key, owner = owner, original = value, label = spec[2]}
+        if typeof(value) == "Instance" and value:IsA("FloatCurve") then
+            field.original = value:GetKeys()
+            if #field.original == 0 then return end
+            field.curve, field.base = value, 100
+            field.min, field.max, field.precision, field.suffix = 0, 500, 1, "%"
+        elseif type(value) == "number" and not table.isfrozen(owner) then
+            if id == "SpringMaxForce" and value == math.huge then value = 0 end
+            if not (math.abs(value) < math.huge) then return end
+            field.base = value
+            field.min = math.min(spec[5] or 0, value)
+            field.max = math.max(spec[3], value * 2)
+            field.precision = spec[4] or 0
+        else
+            return
+        end
+        field.value = field.base
+        state.fields[id] = field
+        local page = state.pages[spec[1]]
+        table.insert(page, field)
+    end
+
+    local function readFields(state, settings)
+        for _, name in order do state.pages[name] = {} end
+        for key, value in settings do
+            if type(key) ~= "string" then continue end
+            if key == "MaterialTractionMultipliers" and type(value) == "table" then
+                for material, multiplier in value do
+                    if type(multiplier) ~= "number" then continue end
+                    local name = tostring(material):gsub("^Enum%.Material%.", "")
+                    addField(state, value, material, "Grip." .. name, {"Surface grip", name, 5, 2})
+                end
+            elseif schema[key] then
+                addField(state, settings, key, key, schema[key])
+            elseif type(value) == "number" or (typeof(value) == "Instance" and value:IsA("FloatCurve")) then
+                local label = key:gsub("(%l)(%u)", "%1 %2")
+                local span = type(value) == "number" and math.max(10, math.abs(value) * 3) or 100
+                addField(state, settings, key, key, {"Other", label, span, 2, -span})
+            end
+        end
+        for _, name in order do
+            local fields = state.pages[name]
+            table.sort(fields, function(a, b) return a.label < b.label end)
+            for first = 1, #fields, rowCount do
+                local title = name
+                if #fields > rowCount then title ..= " " .. math.ceil(first / rowCount) end
+                state.sections[title] = {fields = fields, first = first}
+                table.insert(state.titles, title)
+            end
+        end
+    end
+
+    local function showSection(title)
+        syncing = true
+        table.clear(bindings)
+        local page = active and active.sections[title]
+        for i, slider in rows do
+            local field = page and page.fields[page.first + i - 1]
+            if field then
+                bindings[i] = field
+                slider.Min, slider.Max, slider.Rounding = field.min, field.max, field.precision
+                slider.Text, slider.Suffix = field.label, field.suffix or ""
+                slider:SetValue(field.value)
+            end
+            slider:SetVisible(field ~= nil)
+        end
+        syncing = false
+    end
+
+    local function validValue(state, field, value)
+        if type(value) ~= "number" or not (value >= field.min and value <= field.max) then return false end
+        local fields = state.fields
+        if field.id == "SpringMinLength" and fields.SpringMaxLength then
+            return value <= fields.SpringMaxLength.value
+        end
+        if field.id == "SpringMaxLength" and fields.SpringMinLength then
+            return value >= fields.SpringMinLength.value
+        end
+        return true
+    end
+
+    local function editField(i, value)
+        local field = bindings[i]
+        if syncing or not enabled or not active or not field then return end
+        local vehicle, module = currentSeat()
+        if vehicle ~= active.vehicle or module ~= active.module then return end
+        if not validValue(active, field, value) or not pcall(applyField, field, value) then
+            syncing = true
+            rows[i]:SetValue(field.value)
+            syncing = false
+            library:Notify("Setting unavailable or outside the suspension limits.")
+            return
+        end
+        local profile = vehicleEditor.profiles[active.name] or {}
+        if value == field.base then profile[field.id] = nil else profile[field.id] = value end
+        vehicleEditor.profiles[active.name] = profile
+        vehicleEditor.save()
+    end
+
+    local function loadProfile(state)
+        local profile = vehicleEditor.profiles[state.name]
+        if not profile then return end
+        -- Validate the pair together so both ends may move beyond the stock range.
+        local low, high = state.fields.SpringMinLength, state.fields.SpringMaxLength
+        local function desired(field)
+            if not field then return end
+            local value = profile[field.id]
+            if type(value) == "number" and value >= field.min and value <= field.max then return value end
+            return field.base
+        end
+        local validPair = not low or not high or desired(low) <= desired(high)
+        for _, field in state.fields do
+            local value = desired(field)
+            if value ~= field.base and (validPair or (field ~= low and field ~= high)) then
+                if not pcall(applyField, field, value) then warn("Could not apply " .. field.id) end
+            end
+        end
+    end
+
+    local function detach()
+        local previous = active
+        active = nil
+        if previous then
+            cancelEdit()
+            restore(previous)
+        end
+        showSection(nil)
+        section:SetVisible(false)
+    end
+
+    local function attach(state)
+        local ok, settings = pcall(require, state.module)
+        if stopped or active ~= state then return end
+        local vehicle, module = currentSeat()
+        if vehicle ~= state.vehicle or module ~= state.module then return end
+        if not ok or type(settings) ~= "table" or not pcall(readFields, state, settings) then
+            status:SetText(state.name .. " • Cannot read vehicle settings.")
+            return
+        end
+        if #state.titles == 0 then
+            status:SetText(state.name .. " • No editable settings.")
+            return
+        end
+        loadProfile(state)
+        status:SetText(state.name .. " • Tuning active")
+        section:SetValues(state.titles)
+        section:SetValue(state.titles[1])
+        section:SetVisible(true)
+    end
+
+    local lastVehicle, lastModule
+    local function checkSeat(force)
+        if stopped or not ready then return end
+        local vehicle, module = currentSeat()
+        if not force and lastVehicle == vehicle and lastModule == module then return end
+        lastVehicle, lastModule = vehicle, module
+        if active then detach() end
+        if not vehicle then
+            status:SetText("Take a seat to tune a vehicle.")
+            return
+        end
+        if not enabled then
+            status:SetText(vehicle.Name .. " • Original settings")
+            return
+        end
+        if not module then
+            status:SetText(vehicle.Name .. " • Waiting for Configuration.")
+            return
+        end
+        active = {vehicle = vehicle, module = module, name = vehicle.Name, fields = {}, pages = {}, titles = {}, sections = {}}
+        status:SetText(vehicle.Name .. " • Reading settings…")
+        task.spawn(attach, active)
+    end
+
+    panel:AddToggle("vehicleTuning", {
+        Text = "Enable vehicle tuning", Default = false,
+        Callback = function(value)
+            enabled = value
+            checkSeat(true)
+        end,
+    })
+    panel:AddButton("Refresh vehicle", function() checkSeat(true) end)
+    panel:AddButton({
+        Text = "Reset this vehicle type", DoubleClick = true,
+        Func = function()
+            if not active then library:Notify("Enable tuning while seated first.") return end
+            vehicleEditor.profiles[active.name] = nil
+            vehicleEditor.save()
+            checkSeat(true)
+        end,
+    })
+    panel:AddLabel("Settings save by vehicle name. Leaving the seat restores the original values.", true)
+    panel:AddLabel("Curve sliders use 100% for stock performance. Right-click a slider to type.", true)
+    section = tuning:AddDropdown("vehicleSection", {
+        Text = "Category", Values = {}, Default = 1, AllowNull = false, Visible = false,
+        Callback = showSection,
+    })
+    for i = 1, rowCount do
+        local id = "vehicleTuneRow" .. i
+        table.insert(ignored, id)
+        rows[i] = addSlider(tuning, id, {
+            Text = "Setting", Default = 0, Min = 0, Max = 1, Rounding = 2,
+            Compact = true, Visible = false, DynamicLimits = true,
+            Callback = function(value) editField(i, value) end,
+        })
+    end
+    savemanager:SetIgnoreIndexes(ignored)
+    local connection
+    function vehicleEditor.start(save)
+        if stopped then return end
+        ready, vehicleEditor.save = true, save
+        local elapsed = 0
+        connection = runserv.Heartbeat:Connect(function(dt)
+            elapsed += dt
+            if elapsed >= 0.2 then
+                elapsed = 0
+                checkSeat(false)
+            end
+        end)
+        checkSeat(true)
+    end
+    function vehicleEditor.stop()
+        stopped = true
+        if connection then connection:Disconnect() end
+        detach()
+    end
+end
+
 -- Weapon controls
 do
     local section = tabs.guns:AddLeftTabbox()
@@ -783,7 +1093,7 @@ do
         if not writable then
             storage:SetText("Session only. Profile storage unavailable.")
         elseif name and profiles[profileKey] then
-            storage:SetText(dirty and "Saving weapon profiles…" or "Custom profile • Saved")
+            storage:SetText(dirty and "Saving profiles…" or "Custom profile • Saved")
         else
             storage:SetText(name and "Shared defaults • Edits create a profile." or "Equip a gun to edit its profile.")
         end
@@ -792,12 +1102,14 @@ do
     local function flush()
         if not dirty or not writable then return end
         local ok = pcall(function()
-            writefile(path, json:JSONEncode({version = 1, guns = profiles, melee = meleeEditor.profiles}))
+            writefile(path, json:JSONEncode({
+                version = 1, guns = profiles, melee = meleeEditor.profiles, vehicles = vehicleEditor.profiles,
+            }))
         end)
         dirty = not ok
         if not ok then
             writable = false
-            library:Notify("Weapon profiles could not be saved. Changes will last for this session.")
+            library:Notify("Profiles could not be saved. Changes will last for this session.")
         end
         updateStatus()
     end
@@ -830,9 +1142,11 @@ do
             if not isfile(path) then return end
             local data = json:JSONDecode(readfile(path))
             assert(data.version == 1 and type(data.guns) == "table")
-            if type(data.melee) == "table" then
-                for name, values in data.melee do
-                    if type(name) == "string" and type(values) == "table" then meleeEditor.profiles[name] = values end
+            for category, editor in {melee = meleeEditor, vehicles = vehicleEditor} do
+                if type(data[category]) == "table" then
+                    for name, values in data[category] do
+                        if type(name) == "string" and type(values) == "table" then editor.profiles[name] = values end
+                    end
                 end
             end
             for name, values in data.guns do
@@ -847,7 +1161,7 @@ do
         end)
         if not ok then
             writable = false
-            library:Notify("Could not read weapon profiles. Existing data will be left intact.")
+            library:Notify("Could not read saved profiles. Existing data will be left intact.")
         end
     end
 
@@ -1341,6 +1655,7 @@ do
         defaults = table.clone(weapon)
         readProfiles()
         meleeEditor.save = saveSoon
+        vehicleEditor.start(saveSoon)
         separateHubDefaults()
         initialized = true
         showControls()
@@ -2145,48 +2460,111 @@ do
     end
 end
 
+-- Layer quick lighting changes over the existing manual controls. Capture
+-- each property when first overridden, including later time/weather changes.
 do
-    lightingGroup:AddToggle('lighthingoverride',{
-        Default = false,
-        Text = "Override world lighting",
-        Callback = function(v)
-            if v then
-                lightingcon = runserv.Heartbeat:Connect(function()
-                    lighting.Ambient = newlighting.Ambient
-                    lighting.OutdoorAmbient = newlighting.OutdoorAmbient
-                    lighting.Brightness = newlighting.Brightness
-                    lighting.ClockTime = newlighting.ClockTime
-                    lighting.FogColor = newlighting.FogColor
-                    lighting.FogStart = newlighting.FogStart
-                    lighting.FogEnd = newlighting.FogEnd
-                    lighting.GlobalShadows = newlighting.GlobalShadows
-                    lighting.ColorShift_Top = newlighting.ColorShift_Top
-                    lighting.ColorShift_Bottom = newlighting.ColorShift_Bottom
-                    lighting.EnvironmentDiffuseScale = newlighting.EnvironmentDiffuseScale
-                    lighting.EnvironmentSpecularScale = newlighting.EnvironmentSpecularScale
-                    lighting.ShadowSoftness = newlighting.ShadowSoftness
-                end)
-            else
-                if lightingcon then
-                    lightingcon:Disconnect()
-                    lightingcon = nil
-                end
-
-                lighting.Ambient = oldlighting.Ambient
-                lighting.OutdoorAmbient = oldlighting.OutdoorAmbient
-                lighting.Brightness = oldlighting.Brightness
-                lighting.ClockTime = oldlighting.ClockTime
-                lighting.FogColor = oldlighting.FogColor
-                lighting.FogStart = oldlighting.FogStart
-                lighting.FogEnd = oldlighting.FogEnd
-                lighting.GlobalShadows = oldlighting.GlobalShadows
-                lighting.ColorShift_Top = oldlighting.ColorShift_Top
-                lighting.ColorShift_Bottom = oldlighting.ColorShift_Bottom
-                lighting.EnvironmentDiffuseScale = oldlighting.EnvironmentDiffuseScale
-                lighting.EnvironmentSpecularScale = oldlighting.EnvironmentSpecularScale
-                lighting.ShadowSoftness = oldlighting.ShadowSoftness
+    local manual, bright, clearFog, inventory = false, false, false, false
+    local original, applied, atmospheres = {}, {}, {}
+    local backpack = Enum.CoreGuiType.Backpack
+    local previousBackpack
+    local fullbright = {
+        Brightness = 2, ClockTime = 14, GlobalShadows = false,
+        Ambient = Color3.new(1, 1, 1), OutdoorAmbient = Color3.new(1, 1, 1),
+    }
+    local function syncLighting()
+        for name, custom in newlighting do
+            local value
+            if manual then value = custom end
+            if bright and fullbright[name] ~= nil then value = fullbright[name] end
+            if clearFog and (name == "FogStart" or name == "FogEnd") then
+                value = name == "FogEnd" and 1000000 or 999999
+            end
+            if value ~= nil then
+                local current = lighting[name]
+                if current ~= applied[name] then original[name] = current end
+                if current ~= value then lighting[name] = value end
+                applied[name] = lighting[name]
+            elseif original[name] ~= nil then
+                if lighting[name] == applied[name] then lighting[name] = original[name] end
+                original[name], applied[name] = nil, nil
             end
         end
+        for atmosphere, saved in atmospheres do
+            if not clearFog or atmosphere.Parent ~= lighting then
+                if atmosphere.Density == 0 then atmosphere.Density = saved.Density end
+                if atmosphere.Haze == 0 then atmosphere.Haze = saved.Haze end
+                atmospheres[atmosphere] = nil
+            end
+        end
+        if clearFog then
+            for _, child in lighting:GetChildren() do
+                if not child:IsA("Atmosphere") then continue end
+                local saved = atmospheres[child] or {Density = child.Density, Haze = child.Haze}
+                atmospheres[child] = saved
+                if child.Density ~= 0 then saved.Density, child.Density = child.Density, 0 end
+                if child.Haze ~= 0 then saved.Haze, child.Haze = child.Haze, 0 end
+            end
+        end
+    end
+
+    local function syncInventory()
+        if inventory then
+            local ok, current = pcall(startergui.GetCoreGuiEnabled, startergui, backpack)
+            if not ok then return end
+            if previousBackpack == nil then previousBackpack = current end
+            if not current then pcall(startergui.SetCoreGuiEnabled, startergui, backpack, true) end
+        elseif previousBackpack ~= nil then
+            if pcall(startergui.SetCoreGuiEnabled, startergui, backpack, previousBackpack) then
+                previousBackpack = nil
+            end
+        end
+    end
+
+    lightingGroup:AddToggle("fullbright", {
+        Text = "Fullbright", Default = false,
+        Tooltip = "Bright daylight and no shadows. Overrides manual brightness and time.",
+        Callback = function(value)
+            bright = value
+            syncLighting()
+        end,
+    })
+    lightingGroup:AddToggle("removefog", {
+        Text = "Remove fog", Default = false,
+        Tooltip = "Clear distance fog and atmospheric haze.",
+        Callback = function(value)
+            clearFog = value
+            syncLighting()
+        end,
+    })
+    misc:AddToggle("alwaysinventory", {
+        Text = "Always enable inventory", Default = false,
+        Tooltip = "Keep the Roblox Backpack and hotbar available while seated and after respawning.",
+        Callback = function(value)
+            inventory = value
+            syncInventory()
+        end,
+    })
+    local elapsed = 0
+    local heartbeat = runserv.Heartbeat:Connect(function(dt)
+        elapsed += dt
+        if elapsed < 0.15 then return end
+        elapsed = 0
+        if manual or bright or clearFog then syncLighting() end
+        if inventory or previousBackpack ~= nil then syncInventory() end
+    end)
+    stopWorld = function()
+        heartbeat:Disconnect()
+        manual, bright, clearFog, inventory = false, false, false, false
+        syncLighting()
+        syncInventory()
+    end
+
+    lightingGroup:AddToggle("lighthingoverride", {
+        Text = "Manual lighting", Default = false,
+        Callback = function(value)
+            manual = value
+            syncLighting()
+        end,
     })
 
     local worldvisuals = lightingGroup:AddDependencyBox()
@@ -2350,6 +2728,8 @@ end
 
 library:OnUnload(function()
     cancelEdit()
+    stopWorld()
+    vehicleEditor.stop()
     stopAim()
     stopESP()
     overlay:Destroy()
@@ -2366,11 +2746,6 @@ library:OnUnload(function()
         jumppowercon = nil
     end
 
-    if lightingcon then
-        lightingcon:Disconnect()
-        lightingcon = nil
-    end
-
     if staffdetectorcon then
         staffdetectorcon:Disconnect()
         staffdetectorcon = nil
@@ -2381,20 +2756,6 @@ library:OnUnload(function()
         meleeauracon = nil
     end
 
-    lighting.Ambient = oldlighting.Ambient
-    lighting.OutdoorAmbient = oldlighting.OutdoorAmbient
-    lighting.Brightness = oldlighting.Brightness
-    lighting.ClockTime = oldlighting.ClockTime
-    lighting.FogColor = oldlighting.FogColor
-    lighting.FogStart = oldlighting.FogStart
-    lighting.FogEnd = oldlighting.FogEnd
-    lighting.GlobalShadows = oldlighting.GlobalShadows
-    lighting.ColorShift_Top = oldlighting.ColorShift_Top
-    lighting.ColorShift_Bottom = oldlighting.ColorShift_Bottom
-    lighting.EnvironmentDiffuseScale = oldlighting.EnvironmentDiffuseScale
-    lighting.EnvironmentSpecularScale = oldlighting.EnvironmentSpecularScale
-    lighting.ShadowSoftness = oldlighting.ShadowSoftness
-    
     library.Unloaded = true
 end)
 
