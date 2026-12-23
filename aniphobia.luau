@@ -1,0 +1,2195 @@
+local library = loadstring(game:HttpGet("https://raw.githubusercontent.com/pubmain/LinoriaLib/refs/heads/main/Library.lua"))() 
+local thememanager = loadstring(game:HttpGet("https://raw.githubusercontent.com/pubmain/LinoriaLib/refs/heads/main/addons/ThemeManager.lua"))() 
+local savemanager = loadstring(game:HttpGet("https://raw.githubusercontent.com/pubmain/LinoriaLib/refs/heads/main/addons/SaveManager.lua"))() 
+
+local options = library.Options
+local toggles = library.Toggles
+library.ToggleKeybind = "Del"
+
+local execname = identifyexecutor() or "Hub"
+
+local window = library:CreateWindow({
+	Title = "Aniphobia | " .. execname,
+	Center = true,
+	AutoShow = true,
+	Resizable = true,
+	ShowCustomCursor = true,
+	UnlockMouseWhileOpen = true,
+	TabPadding = 8,
+	MenuFadeTime = 0.5,
+	NotifySide = "Right",
+	ShowToggleFrameInKeybinds = true,
+})
+
+local tabs = {
+	main = window:AddTab("Main"),
+    visuals = window:AddTab("Visuals"),
+    misc = window:AddTab("Miscellaneous"),
+    config = window:AddTab("Configs")
+}
+
+local main = tabs.main:AddLeftGroupbox("Targeting")
+local profileGroup = tabs.main:AddRightGroupbox("Weapon profiles")
+local itemteleports = tabs.main:AddRightTabbox()
+local poiteleports = tabs.main:AddRightGroupbox("Location teleport")
+local objectvisuals = tabs.visuals:AddLeftTabbox()
+local placementVisuals = tabs.visuals:AddRightTabbox()
+local worldvisuals = tabs.visuals:AddRightGroupbox("World lighting")
+local misc = tabs.misc:AddLeftGroupbox("Notifications")
+
+local lighting = cloneref(game:GetService("Lighting"))
+local runserv = cloneref(game:GetService("RunService"))
+local startergui = cloneref(game:GetService("StarterGui"))
+local localplayer = cloneref(game:GetService("Players")).LocalPlayer
+local character = localplayer.Character
+local players = game:GetService("Players")
+local input = game:GetService("UserInputService")
+local overlay = Instance.new("ScreenGui")
+overlay.Name = "AniphobiaOverlay"
+overlay.ResetOnSpawn = false
+overlay.IgnoreGuiInset = true
+overlay.ScreenInsets = Enum.ScreenInsets.None
+overlay.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+overlay.Parent = localplayer:WaitForChild("PlayerGui")
+
+local function create(class, parent, properties)
+    local item = Instance.new(class)
+    for key, value in properties do item[key] = value end
+    item.Parent = parent
+    return item
+end
+
+-- Linoria returns the slider controller but keeps its input frame private.
+-- Look only at the frames added by this call, including sliders in hidden tabs.
+local editing
+local function cancelEdit()
+    if editing then
+        local box = editing
+        editing = nil
+        box:Destroy()
+    end
+end
+
+local function parseSliderValue(slider, text)
+    local value = tonumber((text:gsub(",", ".")))
+    if not value or value ~= value or math.abs(value) == math.huge then return nil end
+    local precision = 10 ^ slider.Rounding
+    local bounded = math.clamp(value, slider.Min, slider.Max)
+    return math.clamp(math.round(bounded * precision) / precision, slider.Min, slider.Max)
+end
+
+local function editSlider(slider, bar)
+    if slider.Disabled or not slider.Visible or library:MouseIsOverOpenedFrame() then return end
+    cancelEdit()
+    local box = create("TextBox", bar, {
+        Name = "ExactValue", Text = tostring(slider.Value), ClearTextOnFocus = false,
+        Size = UDim2.fromScale(1, 1), BackgroundColor3 = library.MainColor,
+        BorderColor3 = library.AccentColor, TextColor3 = Color3.new(1, 1, 1),
+        Font = Enum.Font.Code, TextSize = 13, ZIndex = 30,
+    })
+    editing = box
+    box.FocusLost:Connect(function(enter)
+        if editing ~= box then return end
+        local value = parseSliderValue(slider, box.Text)
+        cancelEdit()
+        if not enter or slider.Disabled or not slider.Visible then return end
+        if value == nil then
+            library:Notify("Enter a number between " .. slider.Min .. " and " .. slider.Max .. ".")
+            return
+        end
+        slider:SetValue(value)
+        library:AttemptSave()
+    end)
+    box:CaptureFocus()
+    box.CursorPosition = #box.Text + 1
+    box.SelectionStart = 1
+end
+
+local function addSlider(group, id, info)
+    local container = group.Container
+    local existing = {}
+    for _, child in container:GetChildren() do existing[child] = true end
+    local hint = "Right-click to type a value (" .. info.Min .. " to " .. info.Max .. "). Press Enter to apply."
+    info.Tooltip = info.Tooltip and (info.Tooltip .. " " .. hint) or hint
+    local slider = group:AddSlider(id, info)
+    for _, outer in container:GetChildren() do
+        if existing[outer] or not outer:IsA("Frame") then continue end
+        local bar = outer:FindFirstChildOfClass("Frame")
+        if bar and bar:FindFirstChildOfClass("TextLabel") then
+            bar.InputBegan:Connect(function(event)
+                if event.UserInputType == Enum.UserInputType.MouseButton2 then editSlider(slider, bar) end
+            end)
+            break
+        end
+    end
+    return slider
+end
+
+library:GiveSignal(input.InputBegan:Connect(function(event)
+    if editing and event.KeyCode == Enum.KeyCode.Escape then cancelEdit() end
+end))
+
+-- Control IDs are stable so saved configurations remain independent per category.
+local function controls(group, state, prefix)
+    state.revision = 0
+    local function bind(key, label, default, id)
+        state[key] = default
+        return prefix .. (id or key), {
+            Text = label, Default = default,
+            Callback = function(value)
+                state[key] = value
+                state.revision += 1
+            end,
+        }
+    end
+    local function toggle(key, label, default, id)
+        group:AddToggle(bind(key, label, default, id))
+    end
+    local function slider(key, label, default, min, max, decimals, id)
+        local index, args = bind(key, label, default, id)
+        args.Min, args.Max, args.Rounding, args.Compact = min, max, decimals or 0, true
+        addSlider(group, index, args)
+    end
+    local function color(key, label, default)
+        local index, args = bind(key, label, default)
+        args.Title = label
+        group:AddLabel(label):AddColorPicker(index, args)
+    end
+    local function choice(key, label, values, default)
+        local index, args = bind(key, label, default)
+        args.Values, args.Multi = values, false
+        group:AddDropdown(index, args)
+    end
+    return toggle, slider, color, choice
+end
+
+local function waifus()
+    return workspace:FindFirstChild("Waifus")
+end
+
+local stopAim, stopESP
+
+local walkspeedcon
+local jumppowercon
+local lightingcon
+local staffdetectorcon
+local meleeauracon
+
+local lootfolder = game:GetService("Workspace"):FindFirstChild("LootItems", true) -- hopefully only one loot folder
+local ammofolder = game:GetService("Workspace"):FindFirstChild("AmmoBoxes")
+local vehiclefolder = game:GetService("Workspace"):FindFirstChild("Vehicles")
+local ogcframe
+
+local oldlighting = {
+    Ambient = lighting.Ambient,
+    OutdoorAmbient = lighting.OutdoorAmbient,
+    Brightness = lighting.Brightness,
+    ClockTime = lighting.ClockTime,
+    FogColor = lighting.FogColor,
+    FogStart = lighting.FogStart,
+    FogEnd = lighting.FogEnd,
+    GlobalShadows = lighting.GlobalShadows,
+    ColorShift_Top = lighting.ColorShift_Top,
+    ColorShift_Bottom = lighting.ColorShift_Bottom,
+    EnvironmentDiffuseScale = lighting.EnvironmentDiffuseScale,
+    EnvironmentSpecularScale = lighting.EnvironmentSpecularScale,
+    ShadowSoftness = lighting.ShadowSoftness
+}
+
+local newlighting = {
+    Ambient = oldlighting.Ambient,
+    OutdoorAmbient = oldlighting.OutdoorAmbient,
+    Brightness = oldlighting.Brightness,
+    ClockTime = oldlighting.ClockTime,
+    FogColor = oldlighting.FogColor,
+    FogStart = oldlighting.FogStart,
+    FogEnd = oldlighting.FogEnd,
+    GlobalShadows = oldlighting.GlobalShadows,
+    ColorShift_Top = oldlighting.ColorShift_Top,
+    ColorShift_Bottom = oldlighting.ColorShift_Bottom,
+    EnvironmentDiffuseScale = oldlighting.EnvironmentDiffuseScale,
+    EnvironmentSpecularScale = oldlighting.EnvironmentSpecularScale,
+    ShadowSoftness = oldlighting.ShadowSoftness
+}
+
+local pois = { -- idfk what to call them, tried to sort by biome
+    Spawn = CFrame.new(5987.57031, 16.5, 1156.05176, 1, 0, 0, 0, 1, 0, 0, 0, 1),
+    Chruch = CFrame.new(2801.84644, 115.682617, -3469.67188, 1, -1.10121211e-10, 1.09368284e-05, 1.09052239e-10, 1, 9.77408021e-08, -1.09368284e-05, -9.77408021e-08, 1),
+    Garage = CFrame.new(4710.32227, 214.540283, -3484.44849, 0.537308574, 7.04511649e-08, 0.843385696, -1.95816453e-12, 1, -8.35324983e-08, -0.843385696, 4.48810766e-08, 0.537308574),
+    Campgrounds = CFrame.new(-3689.74365, 426.016876, 4537.26562, 0.57354486, 7.39772545e-08, 0.81917417, 5.98888439e-11, 1, -9.03490474e-08, -0.81917417, 5.1868291e-08, 0.57354486),
+    Town = CFrame.new(2378.50049, 245.499985, -2276.53662, 1, 2.80253043e-10, -5.80242568e-06, -2.80690304e-10, 1, -7.53593952e-08, 5.80242568e-06, 7.53593952e-08, 1),
+    GeneralStore = CFrame.new(-1529.76697, 549.602905, -907.772705, 1, 1.02848452e-09, -1.99808583e-05, -1.02773434e-09, 1, 3.75444209e-08, 1.99808583e-05, -3.75443996e-08, 1),
+    Town2 = CFrame.new(4032.1228, 214.540283, -4890.06494, 0.0104378518, -7.10990644e-09, 0.999945521, -2.86922552e-09, 1, 7.14024395e-09, -0.999945521, -2.94359803e-09, 0.0104378518),
+    Farm = CFrame.new(-2833.5, 212.142212, -4971.66406, 1, -6.80612094e-11, -1.43421803e-05, 6.91225757e-11, 1, 7.40031041e-08, 1.43421803e-05, -7.40031041e-08, 1),
+    LittleRedRock = CFrame.new(-1571.7196, 363.837921, 4629.05908, 0.707112789, 3.91231332e-08, 0.707100749, 8.69078698e-11, 1, -5.54158461e-08, -0.707100749, 3.92467072e-08, 0.707112789),
+    MilitaryCheckpoint = CFrame.new(2106.74731, 562.060791, 1021.68262, 0.866034448, -6.84037227e-09, 0.499984324, 7.90957369e-11, 1, 1.35441702e-08, -0.499984324, -1.16901715e-08, 0.866034448),
+    BigCity = CFrame.new(-2200.21973, 363.834045, 1950.64746, -0.0130356885, 1.0783384e-08, -0.999915004, -1.2999025e-08, 1, 1.09537659e-08, 0.999915004, 1.31407099e-08, -0.0130356885),
+    Tunnel =  CFrame.new(75.8673325, 363.838531, 2870.13159, -0.999939263, -5.89948215e-08, -0.0110214977, -5.9181712e-08, 1, 1.66309633e-08, 0.0110214977, 1.72822237e-08, -0.999939263),
+    Oilfield = CFrame.new(-1872.19775, 323.040833, 5569.59619, -0.335672826, -3.99522193e-08, -0.941978633, -2.32102977e-08, 1, -3.41421256e-08, 0.941978633, 1.04030207e-08, -0.335672826),
+    RangerStation = CFrame.new(-2942.698, 478.68634, 4452.89062, 0.279120117, -1.04641718e-09, -0.960256219, 4.65067496e-09, 1, 2.62096539e-10, 0.960256219, -4.53899585e-09, 0.279120117),
+    UnnamedCity = CFrame.new(-4753.72656, 461.458984, 5370.6167, -0.420061201, -1.13679643e-08, 0.907495797, -2.697975e-08, 1, 3.83671185e-11, -0.907495797, -2.44678944e-08, -0.420061201),
+    DriveIn = CFrame.new(-3678.05981, 403.437622, 6358.90332, 0.906787574, -4.37712266e-08, 0.421587795, 4.91969532e-09, 1, 9.32429884e-08, -0.421587795, -8.24774986e-08, 0.906787574),
+    RadioStation = CFrame.new(1677.93359, 728.692566, -467.033844, 0.999978244, 1.4129669e-08, 0.0065926956, -1.37665781e-08, 1, -5.51200827e-08, -0.0065926956, 5.50281278e-08, 0.999978244),
+    Woodmill = CFrame.new(3412.73047, 702.275269, 171.531189, -0.252075523, 5.88380651e-08, -0.967707574, -1.10960912e-08, 1, 6.36918855e-08, 0.967707574, 2.67929359e-08, -0.252075523),
+    GoldRushCasino = CFrame.new(4354.12939, 702.275757, -1386.62708, -0.829878628, 6.86719162e-08, -0.557944, 2.46416203e-08, 1, 8.64286775e-08, 0.557944, 5.79766706e-08, -0.829878628),
+    Bridge = CFrame.new(4321.82959, 214.540283, -2877.57959, 0.532867968, 1.49249484e-08, 0.84619838, -3.67798272e-08, 1, 5.52334312e-09, -0.84619838, -3.40662432e-08, 0.532867968),
+    MiningSite = CFrame.new(-5033.01465, 609.094666, -1250.09045, -0.350035757, -4.61072815e-08, 0.936736345, 2.76262035e-09, 1, 5.02535187e-08, -0.936736345, 2.01783745e-08, -0.350035757),
+    Junkyard = CFrame.new(-3703.76221, 268.084229, 1932.23645, 0.99996525, -5.82172852e-11, -0.00833883509, 1.83872292e-10, 1, 1.50678865e-08, 0.00833883509, -1.50688955e-08, 0.99996525),
+    TumbleWeed = CFrame.new(-8293.91211, 212.621979, 870.174561, -0.863627434, -5.0147321e-08, -0.504130602, -4.78630504e-08, 1, -1.74785573e-08, 0.504130602, 9.03426756e-09, -0.863627434),
+    Racetrack = CFrame.new(-5982.41406, 212.633423, -2887.49341, -0.998292863, -9.12524545e-09, -0.0584069118, -6.32177954e-09, 1, -4.81836473e-08, 0.0584069118, -4.77321542e-08, -0.998292863),
+    DesertGasStation = CFrame.new(-7360.72705, 212.628632, -2373.35767, 0.906328142, -3.90909989e-08, 0.42257461, 1.89837417e-11, 1, 9.24660171e-08, -0.42257461, -8.37965359e-08, 0.906328142),
+    DesertCheckpoint = CFrame.new(-8354.36621, 212.623657, -619.24707, -0.999991655, 6.8980438e-10, -0.00409051264, 6.89012403e-10, 1, 1.95022998e-10, 0.00409051264, 1.92202948e-10, -0.999991655),
+    MilitaryBase = CFrame.new(-5470.07178, 212.650604, -5007.16455, -0.00476636924, -2.09601261e-08, 0.999988616, -3.77700218e-08, 1, 2.07803357e-08, -0.999988616, -3.76705458e-08, -0.00476636924),
+    Silo = CFrame.new(-8544.0459, 256.574188, -3617.67554, 0.645818174, -7.09905663e-08, 0.763491273, 3.76430798e-08, 1, 6.11401632e-08, -0.763491273, -1.0745266e-08, 0.645818174),
+    Prison = CFrame.new(-6919.08643, 268.078186, 1932.01428, 0.999997973, -4.04168681e-08, 0.00202428736, 4.03272509e-08, 1, 4.43114843e-08, -0.00202428736, -4.42297612e-08, 0.999997973),
+    PowerPlant = CFrame.new(-5271.32617, 268.081787, 1386.19324, 0.999946952, -1.8482579e-08, -0.0102981143, 1.91460803e-08, 1, 6.43307558e-08, 0.0102981143, -6.45245137e-08, 0.999946952),
+    Mansion = CFrame.new(544.336853, 212.651062, -4101.25244, 0.0201368686, -2.18897398e-08, -0.999797225, 9.08551545e-09, 1, -2.17111893e-08, 0.999797225, -8.64647731e-09, 0.0201368686),
+    InsideSilo = CFrame.new(-8786.00684, 240.073883, -3728.62671, -0.77181226, -4.15307682e-08, 0.635850489, -1.52182018e-08, 1, 4.68430486e-08, -0.635850489, 2.64775384e-08, -0.77181226),
+    NukeLaunchRoom = CFrame.new(-8743.53809, 219.07373, -3843.15747, -0.626683116, 5.10456886e-08, -0.779274166, 1.17298548e-07, 1, -2.88259674e-08, 0.779274166, -1.09472474e-07, -0.626683116),
+}
+
+local poinames = {
+    "Spawn",
+    "Chruch",
+    "Garage",
+    "Campgrounds",
+    "Town",
+    "GeneralStore",
+    "Town2",
+    "Farm" ,
+    "LittleRedRock",
+    "MilitaryCheckpoint",
+    "BigCity",
+    "Tunnel",
+    "Oilfield",
+    "RangerStation",
+    "UnnamedCity",
+    "DriveIn",
+    "RadioStation",
+    "Woodmill",
+    "GoldRushCasino",
+    "Bridge",
+    "MiningSite",
+    'Junkyard',
+    "TumbleWeed",
+    "Racetrack",
+    "DesertGasStation",
+    "DesertCheckpoint",
+    "MilitaryBase",
+    "Silo",
+    "Prison",
+    "PowerPlant",
+    "Mansion", 
+    "InsideSilo",
+    "NukeLaunchRoom"    
+}
+
+-- Silent aim uses the same projectile settings as the weapon controls.
+local weapon = {}
+local startWeapons, stopWeapons
+
+do
+    -- An unavailable optional library should not prevent the menu from loading.
+    local loaded, prediction = pcall(function()
+        local source = game:HttpGet("https://raw.githubusercontent.com/7GrandDadPGN/VapeV4ForRoblox/main/src/libraries/prediction.lua")
+        return assert(loadstring(source))()
+    end)
+    if not loaded or type(prediction) ~= "table" or type(prediction.SolveTrajectory) ~= "function" then
+        prediction = nil
+        library:Notify("Prediction unavailable. Using direct aim.")
+    end
+   	local projectilehandler = require(game:GetService("ReplicatedStorage"):FindFirstChild("Modules"):WaitForChild("ProjectileHandler"))
+    local getsettings = require(game:GetService("ReplicatedStorage"):FindFirstChild("Modules"):WaitForChild("GetSetting"))
+    local ogprojectilesim = projectilehandler.SimulateProjectile
+
+    local aim = {}
+    local toggle, slider, color, choice = controls(main, aim, "")
+    toggle("silentaim", "Silent aim", false)
+    choice("hitbox", "Target body part", {"Head", "Torso", "HumanoidRootPart"}, "Head")
+    choice("silenttype", "Choose target nearest to", {"mouse", "position"}, "mouse")
+    slider("silentdistance", "Range (studs, 0 = unlimited)", 2500, 0, 10000)
+    slider("silentchance", "Hit chance (%)", 100, 0, 100)
+    toggle("silentvisible", "Require line of sight", false)
+    toggle("silentpredict", "Predict motion and bullet drop", true)
+    toggle("silentmarker", "Show selected target", false)
+    color("markercolor", "Target marker color", Color3.fromRGB(255, 207, 90))
+    main:AddDivider()
+    main:AddLabel("Mouse targeting • Field of view")
+    choice("fovcenter", "FOV center", {"cursor", "screen center"}, "cursor")
+    slider("silentfov", "Targeting circle size", 30, 1, 180)
+    toggle("showfov", "Show FOV circle", false)
+    color("fovcolor", "Circle color", Color3.fromRGB(125, 210, 255))
+    slider("fovwidth", "Circle thickness (px)", 2, 1, 6)
+    slider("fovtrans", "Circle transparency", 0.1, 0, 1, 2)
+    slider("fovfill", "Circle fill opacity", 0, 0, 1, 2)
+    main:AddDivider()
+
+    local circle = create("Frame", overlay, {
+        Name = "FOV", AnchorPoint = Vector2.new(0.5, 0.5), Visible = false,
+        BorderSizePixel = 0, ZIndex = 4,
+    })
+    create("UICorner", circle, {CornerRadius = UDim.new(1, 0)})
+    local stroke = create("UIStroke", circle, {})
+    local marker = create("Frame", overlay, {
+        Name = "SelectedTarget", AnchorPoint = Vector2.new(0.5, 0.5),
+        Size = UDim2.fromOffset(9, 9), Visible = false, BorderSizePixel = 0, ZIndex = 5,
+    })
+    create("UICorner", marker, {CornerRadius = UDim.new(1, 0)})
+    create("UIStroke", marker, {Thickness = 1, Color = Color3.new(0, 0, 0)})
+
+    -- Use the same viewport coordinates and radius for rendering and selection.
+    local function fovGeometry(camera)
+        local center = aim.fovcenter == "cursor" and input:GetMouseLocation() or camera.ViewportSize / 2
+        return center, camera.ViewportSize.Magnitude * aim.silentfov / 360
+    end
+
+    local function selectTarget(camera)
+        local folder = waifus()
+        local character = localplayer.Character
+        local selfRoot = character and character:FindFirstChild("HumanoidRootPart")
+        if not folder or not selfRoot or not camera then return end
+        local center, radius = fovGeometry(camera)
+        local bestPart, bestRoot, bestScore = nil, nil, math.huge
+        local params
+        if aim.silentvisible then
+            params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            params.FilterDescendantsInstances = {character, camera}
+        end
+        for _, model in folder:GetChildren() do
+            if not model:IsA("Model") then continue end
+            local hum = model:FindFirstChildOfClass("Humanoid")
+            local root = model:FindFirstChild("HumanoidRootPart")
+            if not hum or hum.Health <= 0 or hum:GetState() == Enum.HumanoidStateType.Dead then continue end
+            if not root or not root:IsA("BasePart") then continue end
+            local part = model:FindFirstChild(aim.hitbox)
+            if not part and aim.hitbox == "Torso" then part = model:FindFirstChild("UpperTorso") end
+            if not part or not part:IsA("BasePart") then continue end
+            local score = (root.Position - selfRoot.Position).Magnitude
+            if aim.silentdistance > 0 and score > aim.silentdistance then continue end
+            if aim.silenttype == "mouse" then
+                local point, visible = camera:WorldToViewportPoint(part.Position)
+                if not visible then continue end
+                score = (Vector2.new(point.X, point.Y) - center).Magnitude
+                if score > radius then continue end
+            end
+            if score >= bestScore then continue end
+            if params then
+                local origin = camera.CFrame.Position
+                local hit = workspace:Raycast(origin, part.Position - origin, params)
+                if hit and not hit.Instance:IsDescendantOf(model) then continue end
+            end
+            bestPart, bestRoot, bestScore = part, root, score
+        end
+        return bestPart, bestRoot
+    end
+
+    local preview, elapsed = nil, 0
+    local render = runserv.RenderStepped:Connect(function(dt)
+        local camera = workspace.CurrentCamera
+        circle.Visible = camera ~= nil and aim.showfov and aim.silenttype == "mouse"
+        if circle.Visible then
+            local center, radius = fovGeometry(camera)
+            circle.Position = UDim2.fromOffset(center.X, center.Y)
+            circle.Size = UDim2.fromOffset(radius * 2, radius * 2)
+            circle.BackgroundColor3, circle.BackgroundTransparency = aim.fovcolor, 1 - aim.fovfill
+            stroke.Color, stroke.Thickness, stroke.Transparency = aim.fovcolor, aim.fovwidth, aim.fovtrans
+        end
+        marker.Visible = false
+        if not camera or not aim.silentaim or not aim.silentmarker then
+            preview = nil
+            elapsed = 0.05
+            return
+        end
+        elapsed += dt
+        if elapsed >= 0.05 then
+            preview = selectTarget(camera)
+            elapsed = 0
+        end
+        if preview and preview.Parent then
+            local point, visible = camera:WorldToViewportPoint(preview.Position)
+            marker.Position = UDim2.fromOffset(point.X, point.Y)
+            marker.BackgroundColor3, marker.Visible = aim.markercolor, visible
+        end
+    end)
+
+    local function getbulletspeed(tool, misc)
+        local settings = getsettings(tool, {ModuleName = misc.ModuleName, ModNames = misc.ModNames, BulletId = misc.BulletId}, nil, nil)
+        if not settings then return end
+
+        if settings.ChargedShotAdvanceEnabled and settings.ChargeAlterTable then
+            local level = misc.ChargeLevel or 1
+            local bulletspeed = settings.ChargeAlterTable.BulletSpeed
+            if bulletspeed then
+                if level == 1 and bulletspeed.Level1 then return bulletspeed.Level1 end
+                if level == 2 and bulletspeed.Level2 then return bulletspeed.Level2 end
+                if level == 3 and bulletspeed.Level3 then return bulletspeed.Level3 end
+            end
+        end
+
+        return settings.BulletSpeed
+    end
+
+    local function simulate(v1, tool, v3, bullets, muzzle, v6, misc, replicate)
+        if aim.silentaim and replicate and type(bullets) == "table" and muzzle
+            and math.random(1, 100) <= aim.silentchance then
+            local part, root = selectTarget(workspace.CurrentCamera)
+            if part then
+                local origin
+                if typeof(muzzle) == "Instance" then
+                    origin = muzzle:IsA("Attachment") and muzzle.WorldPosition or muzzle.Position
+                else
+                    origin = muzzle.WorldPosition or muzzle.Position
+                end
+                local target = part.Position
+                if aim.silentpredict and not weapon.hitscan and misc and prediction then
+                    local speed = getbulletspeed(tool, misc)
+                    if speed and speed > 0 and speed < math.huge then
+                        local gravity = workspace.Gravity * (weapon.nodrop and weapon.gravitypercent / 100 or 1)
+                        target = prediction.SolveTrajectory(origin, speed, gravity, target,
+                            root.AssemblyLinearVelocity, nil, nil, nil, nil) or target
+                    end
+                end
+                local offset = target - origin
+                if offset.Magnitude > 0 then
+                    for _, bullet in bullets do
+                        if type(bullet) == "table" then bullet[1] = offset.Unit end
+                    end
+                end
+            end
+        end
+        return ogprojectilesim(v1, tool, v3, bullets, muzzle, v6, misc, replicate)
+    end
+    projectilehandler.SimulateProjectile = simulate
+    stopAim = function()
+        aim.silentaim = false
+        render:Disconnect()
+        if projectilehandler.SimulateProjectile == simulate then
+            projectilehandler.SimulateProjectile = ogprojectilesim
+        end
+    end
+end
+
+do
+    main:AddLabel("Melee attacks")
+    local melee = game:GetService("ReplicatedStorage"):FindFirstChild("MeleeSystem"):WaitForChild("MeleeEvent")
+    local maxdistance = 12
+    local cooldown = 0.5
+    local lastswing = 0
+
+    main:AddToggle('meleeaura',{
+        Default = false,
+        Text = "Auto melee attacks",
+        Tooltip = "Automatically attack nearby enemies with an equipped melee weapon.",
+        Callback = function(v)
+            options.meleeauradistance:SetVisible(v)
+            options.meleeauracooldown:SetVisible(v)
+
+            if v then
+                meleeauracon = runserv.Heartbeat:Connect(function()
+                    local tool = localplayer and localplayer.Character and localplayer.Character:FindFirstChildOfClass("Tool")
+
+                    if tool and tool:FindFirstChild("MeleeHitbox") then
+                        local folder = waifus()
+                        if not folder then return end
+                        for _,v in folder:GetChildren() do
+                            if localplayer and localplayer.Character and v then
+                                local root = v and v:FindFirstChild("HumanoidRootPart")
+                                local hum = v and v:FindFirstChildOfClass("Humanoid")
+                                local selfroot = localplayer and localplayer.Character and localplayer.Character:FindFirstChild("HumanoidRootPart")
+
+                                if v and root and hum and selfroot and hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead then
+                                    local currentdistance = (root.Position - selfroot.Position).Magnitude
+
+                                    if v and currentdistance <= maxdistance and tick() - cooldown >= lastswing then
+                                        lastswing = tick()
+
+                                        melee:FireServer(
+                                            "hit",
+                                            {
+                                                v
+                                            }
+                                        )
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end)
+            else
+                if meleeauracon then
+                    meleeauracon:Disconnect()
+                    meleeauracon = nil
+                end
+            end
+        end
+    })
+
+    addSlider(main, 'meleeauradistance',{
+        Min = 1,
+        Max = 12,
+        Rounding = 1,
+        Default = maxdistance,
+        Compact = true,
+        Text = "Melee range (studs)",
+        Visible = false,
+        Tooltip = "Maximum distance to an enemy in studs.",
+        Callback = function(v) 
+            maxdistance = v
+        end
+    })
+    addSlider(main, 'meleeauracooldown',{
+        Min = 0,
+        Max = 1,
+        Rounding = 1,
+        Default = cooldown,
+        Compact = true,
+        Text = "Attack interval (seconds)",
+        Visible = false,
+        Tooltip = "Time between melee attacks in seconds.",
+        Callback = function(v) 
+            cooldown = v
+        end
+    })
+
+    main:AddDivider()
+end
+
+-- Weapon controls
+do
+    local section = tabs.main:AddLeftTabbox()
+    local ammo = section:AddTab("Ammo")
+    local fire = section:AddTab("Fire rate")
+    local aim = section:AddTab("Accuracy")
+    local rounds = section:AddTab("Bullets")
+    local records = setmetatable({}, {__mode = "k"})
+    local snapshots = setmetatable({}, {__mode = "k"})
+    local connections = {}
+    local activeKeys = {}
+    local stopped, queued, rescan, initialized = false, false, false, false
+    local equipSerial = 0
+    local equipped, profileKey, onChange
+    local loading = false
+    local defaults, profiles = {}, {}
+    local status = profileGroup:AddLabel("Shared weapon defaults", true)
+    local storage = profileGroup:AddLabel("Equip a gun to customize it.", true)
+    local path = "aniphobia/weapon-profiles.json"
+    local json = game:GetService("HttpService")
+    local dirty, writable, saveSerial = false, true, 0
+    local function updateStatus()
+        local name = profileKey and profileKey:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+        status:SetText(name and ("Equipped • " .. name) or "Shared weapon defaults")
+        if not writable then
+            storage:SetText("Session only. Profile storage unavailable.")
+        elseif name and profiles[profileKey] then
+            storage:SetText(dirty and "Saving weapon profiles…" or "Custom profile • Saved")
+        else
+            storage:SetText(name and "Shared defaults • Edits create a profile." or "Equip a gun to edit its profile.")
+        end
+    end
+
+    local function flush()
+        if not dirty or not writable then return end
+        local ok = pcall(function()
+            writefile(path, json:JSONEncode({version = 1, guns = profiles}))
+        end)
+        dirty = not ok
+        if not ok then
+            writable = false
+            library:Notify("Weapon profiles could not be saved. Changes will last for this session.")
+        end
+        updateStatus()
+    end
+
+    local function saveSoon()
+        local firstChange = not dirty
+        dirty = true
+        saveSerial += 1
+        local serial = saveSerial
+        if firstChange then updateStatus() end
+        task.delay(0.45, function()
+            if not stopped and serial == saveSerial then flush() end
+        end)
+    end
+
+    local function validated(id, value)
+        local control = options[id] or toggles[id]
+        if type(defaults[id]) == "boolean" then
+            if type(value) == "boolean" then return value end
+        elseif type(defaults[id]) == "number" then
+            return parseSliderValue(control, tostring(value))
+        elseif type(value) == "string" and table.find(control.Values, value) then
+            return value
+        end
+    end
+
+    local function readProfiles()
+        local ok = pcall(function()
+            if not (isfile and readfile and writefile) then error("Storage unavailable") end
+            if not isfile(path) then return end
+            local data = json:JSONDecode(readfile(path))
+            assert(data.version == 1 and type(data.guns) == "table")
+            for name, values in data.guns do
+                if type(name) ~= "string" or type(values) ~= "table" then continue end
+                local profile = {}
+                for id in defaults do
+                    local value = validated(id, values[id])
+                    if value ~= nil then profile[id] = value end
+                end
+                profiles[name] = profile
+            end
+        end)
+        if not ok then
+            writable = false
+            library:Notify("Could not read weapon profiles. Existing data will be left intact.")
+        end
+    end
+
+    -- Some settings identify their owning tool. Never apply another gun's
+    -- overrides to those tables. Anonymous tables are restored on every swap.
+    local function belongsToEquipped(target)
+        local owner = rawget(target, "Tool")
+        if typeof(owner) == "Instance" and owner:IsA("Tool") then return owner == equipped end
+        local name = rawget(target, "ToolName") or rawget(target, "WeaponName") or rawget(target, "GunName")
+        return type(name) ~= "string" or name == "" or name == profileKey
+    end
+
+    local function register(target, kind, settings)
+        if type(target) ~= "table" or snapshots[target] then return end
+        if not belongsToEquipped(target) then return end
+        local record = records[target]
+        if not record then
+            record = {saved = {}}
+            snapshots[record.saved] = true
+            records[target] = record
+        end
+        record[kind] = true
+        if settings then record.settings = settings end
+        if kind == "gun" then
+            local animations = rawget(target, "ShotgunPumpinAnimations")
+            if type(animations) == "table" then
+                for _, animation in animations do
+                    register(animation, "pump")
+                end
+            end
+        end
+    end
+
+    -- The original GunClient stores live counts separately from its settings.
+    -- Only accept the expected shapes. Leave the function and its references intact.
+    local function registerFire(fn)
+        local settings = debug.getupvalue(fn, 2)
+        if type(settings) ~= "table" or not (rawget(settings, "AmmoPerMag") or rawget(settings, "FireRate")) then return end
+        if not belongsToEquipped(settings) then return end
+        register(settings, "gun")
+        local config = debug.getupvalue(fn, 1)
+        if type(config) == "table" and type(rawget(config, "Ammo")) == "number" then
+            register(config, "reserve")
+        end
+        local live = debug.getupvalue(fn, 3)
+        if type(live) == "table" and (rawget(live, "Mag") or rawget(live, "CurrentFireRate")) then
+            register(live, "live", settings)
+        end
+        local extra = debug.getupvalue(fn, 24)
+        if type(extra) == "table" and (rawget(extra, "Recoil") or rawget(extra, "Spread")) then
+            register(extra, "accuracy")
+        end
+    end
+
+    local function discover()
+        if filtergc then
+            local function match(keys, kind)
+                for _, target in filtergc("table", {Keys = keys}) do register(target, kind) end
+            end
+            match({"AmmoCost", "AmmoPerMag"}, "gun")
+            match({"FireRate", "MaximumFireRate"}, "gun")
+            match({"Recoil"}, "accuracy")
+            if weapon["infinite penetration"] then
+                match({"PenetrationAmount", "PenetrationDepth", "DamageThroughWall", "IgnoreHumanoids"}, "penetration")
+            end
+            if weapon.runwithgun then match({"HoldDownEnabled"}, "sprint") end
+        end
+        if getgc and debug and debug.getinfo and debug.getupvalue then
+            for _, fn in getgc(true) do
+                if type(fn) ~= "function" then continue end
+                local info = debug.getinfo(fn)
+                if info and info.name == "Fire" and string.find(info.short_src or "", "GunClient", 1, true) then
+                    pcall(registerFire, fn)
+                end
+            end
+        end
+    end
+
+    local recoilFields = {
+        "Recoil", "RecoilSpeed", "AngleXMax", "AngleXMin", "AngleYMax", "AngleYMin",
+        "AngleZMax", "AngleZMin", "ScopeKnockbackSpeed", "ScopeKnockbackMultiplier",
+        "ADSRecoilRedution", "ADSRecoilReduction",
+    }
+    local spreadFields = {
+        "Spread", "SpreadX", "SpreadY", "MinSpread", "MaxSpread", "SpreadIncrement",
+        "HipFireSpread", "AimSpread", "ADSSpread", "CrossExpansion",
+    }
+    local reloadSpeeds = {
+        "ReloadAnimationSpeed", "TacticalReloadAnimationSpeed", "ShotgunClipinSpeed",
+        "ShellClipinSpeed", "PreShotgunReloadSpeed", "ShotgunPumpinSpeed",
+    }
+    local function rateForDuration(rate, factor)
+        if factor == 0 then return math.huge end
+        return rate / factor
+    end
+
+    -- Compute each change from the pre-toggle value, even when two controls
+    -- affect the same field. Releasing the last override restores that field.
+    local function update(target, record, reset)
+        local saved = record.saved
+        local changed = false
+        local locked = table.isfrozen(target)
+        local function write(key, value)
+            if rawget(target, key) == value then return end
+            if not changed and locked then setreadonly(target, false) end
+            changed = true
+            rawset(target, key, value)
+        end
+        local function original(key)
+            local slot = saved[key]
+            if slot then return slot.value end
+            return rawget(target, key)
+        end
+        local function put(key, value)
+            local old = original(key)
+            if old == nil or typeof(old) ~= typeof(value) then return end
+            local slot = saved[key] or {value = old}
+            saved[key] = slot
+            slot.pending = value
+        end
+        local function scale(key, factor, speed)
+            local value = original(key)
+            if type(value) == "number" then
+                put(key, speed and rateForDuration(value, factor) or value * factor)
+            end
+        end
+
+        if not reset then
+            local mag = weapon.infiniteammo and weapon.ammomode ~= "reserve"
+            local reserve = weapon.infiniteammo and weapon.ammomode ~= "magazine"
+            if reserve and (record.gun or record.reserve or record.live) then
+                put("Ammo", math.huge)
+                put("MaxAmmo", math.huge)
+                put("LimitedAmmoEnabled", false)
+            end
+            if mag and (record.gun or record.live) then
+                put("AmmoPerMag", math.huge)
+                put("AmmoCost", 0)
+                put("Mag", math.huge)
+            end
+            if record.gun or record.accuracy then
+                if weapon["no recoil"] then
+                    for _, key in recoilFields do scale(key, weapon.recoilpercent / 100) end
+                    if weapon.recoilpercent == 0 then put("CameraRecoilingEnabled", false) end
+                end
+                if weapon["no spread"] then
+                    for _, key in spreadFields do scale(key, weapon.spreadpercent / 100) end
+                end
+                if weapon.scopesway then scale("ScopeSwaySpeed", weapon.swaypercent / 100) end
+            end
+            local reload = weapon.reloadpercent / 100
+            if record.pump and weapon.instantreload then
+                scale("ShotgunPumpinAnimationSpeed", reload, true)
+            end
+            if record.gun then
+                if weapon.rapidfire then
+                    if weapon.firemode == "fixed seconds" then
+                        put("FireRate", weapon.firerate)
+                        put("MaximumFireRate", weapon.firerate)
+                        put("FireRateIncrement", 0)
+                    else
+                        scale("FireRate", weapon.firepercent / 100)
+                    end
+                    if weapon.forceauto then put("Auto", true) end
+                    if weapon.skipdelays then
+                        for _, key in {"DelayBeforeFiring", "DelayAfterFiring", "ChargingTime",
+                            "LaserBeamStartupDelay", "LaserBeamStopDelay", "ShotgunPumpinSpeed"} do
+                            put(key, 0)
+                        end
+                    end
+                end
+                if weapon.instantreload then
+                    scale("ReloadTime", reload)
+                    scale("TacticalReloadTime", reload)
+                    for _, key in reloadSpeeds do scale(key, reload, true) end
+                end
+                if weapon.instantrev and target.MinigunEnabled then
+                    local rev = weapon.revpercent / 100
+                    scale("DelayBeforeFiring", rev)
+                    scale("FireRateIncrement", rev, true)
+                    scale("MinigunRevUpAnimationSpeed", rev, true)
+                    scale("MinigunRevDownAnimationSpeed", rev, true)
+                end
+                if weapon.hitscan then
+                    put("ProjectileType", "Normal")
+                    put("ProjectileMotion", false)
+                    put("BulletType", "Normal")
+                    put("UseBulletSpeed", true)
+                    put("BulletSpeed", math.huge)
+                    put("DecayVelocity", 0)
+                elseif weapon.customspeed then
+                    scale("BulletSpeed", weapon.speedpercent / 100)
+                end
+                if weapon.nodrop or weapon.hitscan then
+                    local gravity = weapon.hitscan and 0 or weapon.gravitypercent / 100
+                    for _, key in {"Acceleration", "Gravity"} do
+                        local value = original(key)
+                        local kind = typeof(value)
+                        if kind == "Vector3" or kind == "Vector2" or kind == "number" then
+                            put(key, value * gravity)
+                        end
+                    end
+                end
+                if weapon.customrange then put("Range", weapon.gunrange == 0 and math.huge or weapon.gunrange) end
+                if weapon.nobounce then put("BounceAmount", 0) end
+            end
+            if record.live and weapon.instantrev and weapon.revpercent == 0 and record.settings.MinigunEnabled then
+                local maxRate = record.settings.MaximumFireRate
+                if type(maxRate) == "number" then put("CurrentFireRate", maxRate) end
+                put("HoldDown", true)
+            end
+            if (record.gun or record.penetration) and weapon["infinite penetration"] then
+                put("PenetrationAmount", 9e9)
+                put("PenetrationDepth", 9e9)
+                put("DamageThroughWall", true)
+                put("IgnoreHumanoids", false)
+            end
+            if (record.gun or record.sprint) and weapon.runwithgun then put("HoldDownEnabled", false) end
+        end
+        for key, slot in saved do
+            -- Commit only the final value when two controls share a field.
+            if slot.pending ~= nil then
+                write(key, slot.pending)
+                slot.pending = nil
+            else
+                write(key, slot.value)
+                saved[key] = nil
+            end
+        end
+        if changed and locked then setreadonly(target, true) end
+    end
+
+    local function applyAll(reset)
+        -- Live minigun rates depend on the updated maximum in the settings.
+        for target, record in records do
+            if not record.live then update(target, record, reset) end
+        end
+        for target, record in records do
+            if record.live then update(target, record, reset) end
+        end
+        if reset then table.clear(records) end
+    end
+
+    local function schedule(scan)
+        if stopped or not initialized then return end
+        rescan = rescan or scan
+        if queued then return end
+        queued = true
+        task.defer(function()
+            queued = false
+            if stopped then return end
+            local enabled = false
+            for _, key in activeKeys do
+                if weapon[key] then enabled = true break end
+            end
+            enabled = enabled and equipped ~= nil
+            if enabled and rescan then discover() end
+            rescan = false
+            applyAll(not enabled)
+        end)
+    end
+
+    local visibility = {}
+    local function showControls()
+        for id, condition in visibility do
+            if options[id] then options[id]:SetVisible(condition()) end
+        end
+    end
+    local function changed(key, value, scan)
+        if weapon[key] == value then return end
+        weapon[key] = value
+        if not initialized or loading then return end
+        onChange(key, value)
+        if not visibility[key] then showControls() end
+        schedule(scan)
+    end
+    local function toggle(group, key, label, default, modifier)
+        weapon[key] = default or false
+        if not modifier then table.insert(activeKeys, key) end
+        group:AddToggle(key, {
+            Text = label, Default = weapon[key],
+            Callback = function(value) changed(key, value, value and not modifier) end,
+        })
+    end
+    local function choice(group, key, label, values)
+        weapon[key] = values[1]
+        group:AddDropdown(key, {
+            Text = label, Default = values[1], Values = values, Multi = false,
+            Callback = function(value) changed(key, value, false) end,
+        })
+    end
+    local function slider(group, key, label, default, min, max, visible, suffix, decimals)
+        weapon[key] = default
+        visibility[key] = visible
+        addSlider(group, key, {
+            Text = label, Default = default, Min = min, Max = max, Rounding = decimals or 0,
+            Compact = true, Visible = visible(), Suffix = suffix or "%",
+            Callback = function(value) changed(key, value, false) end,
+        })
+    end
+
+    toggle(ammo, "infiniteammo", "Infinite ammo")
+    choice(ammo, "ammomode", "Unlimited ammo applies to", {"both", "magazine", "reserve"})
+    ammo:AddDivider()
+    toggle(ammo, "instantreload", "Override reload time")
+    slider(ammo, "reloadpercent", "Reload time (0 = instant)", 0, 0, 100, function() return weapon.instantreload end)
+    ammo:AddDivider()
+    toggle(ammo, "runwithgun", "Shoot while sprinting")
+
+    toggle(fire, "rapidfire", "Override fire rate")
+    choice(fire, "firemode", "Shot interval mode", {"fixed seconds", "% of original"})
+    slider(fire, "firerate", "Time between shots", 0.015, 0, 1, function()
+        return weapon.rapidfire and weapon.firemode == "fixed seconds"
+    end, " s", 3)
+    slider(fire, "firepercent", "Shot interval (50% = 2×)", 50, 1, 200, function()
+        return weapon.rapidfire and weapon.firemode == "% of original"
+    end)
+    toggle(fire, "forceauto", "Force automatic fire", true, true)
+    toggle(fire, "skipdelays", "Skip charge and firing delays", true, true)
+    fire:AddDivider()
+    toggle(fire, "instantrev", "Override minigun spin-up")
+    slider(fire, "revpercent", "Spin-up time (0 = instant)", 0, 0, 100, function() return weapon.instantrev end)
+
+    toggle(aim, "no recoil", "Reduce recoil")
+    slider(aim, "recoilpercent", "Recoil remaining", 0, 0, 100, function() return weapon["no recoil"] end)
+    toggle(aim, "no spread", "Reduce bullet spread")
+    slider(aim, "spreadpercent", "Spread remaining", 0, 0, 100, function() return weapon["no spread"] end)
+    toggle(aim, "scopesway", "Reduce scope sway")
+    slider(aim, "swaypercent", "Scope sway remaining", 0, 0, 100, function() return weapon.scopesway end)
+
+    toggle(rounds, "hitscan", "Hitscan (instant, no drop)")
+    toggle(rounds, "customspeed", "Override bullet speed")
+    slider(rounds, "speedpercent", "Bullet speed", 200, 10, 1000, function()
+        return weapon.customspeed and not weapon.hitscan
+    end)
+    toggle(rounds, "nodrop", "Reduce bullet drop")
+    slider(rounds, "gravitypercent", "Gravity remaining", 0, 0, 100, function()
+        return weapon.nodrop and not weapon.hitscan
+    end)
+    toggle(rounds, "customrange", "Override bullet range")
+    slider(rounds, "gunrange", "Range (0 = unlimited)", 0, 0, 50000, function() return weapon.customrange end, " studs")
+    toggle(rounds, "nobounce", "Disable ricochets")
+    toggle(rounds, "infinite penetration", "Infinite penetration")
+
+    local function setControl(id, value)
+        local control = toggles[id] or options[id]
+        control:SetValue(value)
+    end
+    ammo:AddDivider()
+    ammo:AddButton("Apply classic gun preset", function()
+        setControl("ammomode", "both")
+        setControl("firemode", "% of original")
+        setControl("firepercent", 50)
+        setControl("forceauto", false)
+        setControl("skipdelays", false)
+        for _, id in {"recoilpercent", "spreadpercent", "swaypercent", "reloadpercent", "revpercent", "gunrange"} do
+            setControl(id, 0)
+        end
+        for _, id in {"infiniteammo", "instantreload", "rapidfire", "instantrev", "no recoil",
+            "no spread", "scopesway", "hitscan", "customrange", "nobounce"} do
+            setControl(id, true)
+        end
+    end)
+    ammo:AddButton("Disable weapon changes", function()
+        for _, id in activeKeys do setControl(id, false) end
+    end)
+    ammo:AddButton("Refresh weapon settings", function() schedule(true) end)
+
+    local function loadSelection()
+        cancelEdit()
+        loading = true
+        local values = profiles[profileKey] or defaults
+        for id, fallback in defaults do
+            local value = values[id]
+            if value == nil then value = fallback end
+            if weapon[id] ~= value then setControl(id, value) end
+        end
+        loading = false
+        showControls()
+        updateStatus()
+        schedule(true)
+    end
+
+    onChange = function(id, value)
+        if profileKey then
+            profiles[profileKey] = table.clone(weapon)
+            saveSoon()
+        else
+            defaults[id] = value
+        end
+    end
+
+    -- Hub configs read and write the shared defaults. Loading one while holding
+    -- a customized gun must not overwrite that gun's saved settings.
+    local function separateHubDefaults()
+        for _, kind in {"Slider", "Toggle", "Dropdown"} do
+            local parser = savemanager.Parser[kind]
+            local save, load = parser.Save, parser.Load
+            parser.Save = function(id, object)
+                if defaults[id] ~= nil then return save(id, {Value = defaults[id], Multi = false}) end
+                return save(id, object)
+            end
+            parser.Load = function(id, data)
+                if defaults[id] == nil then return load(id, data) end
+                local value = validated(id, data.value)
+                if value == nil then return end
+                defaults[id] = value
+                if not profiles[profileKey] then
+                    loading = true
+                    setControl(id, value)
+                    loading = false
+                    showControls()
+                    schedule(true)
+                end
+            end
+        end
+    end
+
+    profileGroup:AddButton("Save equipped profile", function()
+        if not profileKey then library:Notify("Equip a gun first.") return end
+        profiles[profileKey] = table.clone(weapon)
+        dirty = true
+        flush()
+        updateStatus()
+    end)
+    profileGroup:AddButton({
+        Text = "Reset gun to shared defaults", DoubleClick = true,
+        Func = function()
+            if not profileKey then library:Notify("Equip a gun first.") return end
+            profiles[profileKey] = nil
+            saveSoon()
+            loadSelection()
+        end,
+    })
+    profileGroup:AddLabel("Right-click a slider to type. Enter applies, Esc cancels.", true)
+
+    local function selectEquipped()
+        if stopped then return end
+        local char = localplayer.Character
+        local gun
+        if char then
+            for _, child in char:GetChildren() do
+                if child:IsA("Tool") and child:FindFirstChild("GunClient") then
+                    gun = child
+                    break
+                end
+            end
+        end
+        if gun == equipped then return end
+        equipSerial += 1
+        local serial = equipSerial
+        applyAll(true)
+        equipped = gun
+        profileKey = gun and gun.Name
+        loadSelection()
+        if gun then
+            -- Some clients create the live weapon settings after the equip event.
+            task.delay(0.5, function()
+                if not stopped and serial == equipSerial then schedule(true) end
+            end)
+        end
+    end
+
+    local function watchCharacter(char)
+        if connections.added then connections.added:Disconnect() end
+        if connections.removed then connections.removed:Disconnect() end
+        if char then
+            local function changedItem(item)
+                if item:IsA("Tool") or item.Name == "GunClient" then task.defer(selectEquipped) end
+            end
+            connections.added = char.DescendantAdded:Connect(changedItem)
+            connections.removed = char.DescendantRemoving:Connect(changedItem)
+        end
+        selectEquipped()
+    end
+
+    startWeapons = function()
+        if stopped then return end
+        defaults = table.clone(weapon)
+        readProfiles()
+        separateHubDefaults()
+        initialized = true
+        showControls()
+        updateStatus()
+        connections.character = localplayer:GetPropertyChangedSignal("Character"):Connect(function()
+            watchCharacter(localplayer.Character)
+        end)
+        watchCharacter(localplayer.Character)
+    end
+    stopWeapons = function()
+        stopped = true
+        flush()
+        for _, connection in connections do connection:Disconnect() end
+        applyAll(true)
+    end
+end
+
+do
+    local loottab = itemteleports:AddTab("Loot")
+    local teleportobject
+    local loot = {}
+
+    local function getloot()
+        table.clear(loot)
+
+        for _,v in lootfolder:GetChildren() do -- ui lib treats object with same name as same entry ffs, would do counting method but debugid is easier and shorter
+            if v and v.Name then
+                local uid = v.Name .. v:GetDebugId()
+                table.insert(loot, uid)
+            end
+        end
+    end
+
+    loottab:AddDropdown('lootobjects',{
+		Values = loot,
+		Default = loot[1] or "None",
+		Multi = false,
+		Text = "Loot item",
+		Callback = function(v)
+            for _,l in lootfolder:GetChildren() do
+                if string.find(v, l.Name) then
+                    teleportobject = l
+                end
+            end
+		end
+	})
+
+    lootteleport = loottab:AddButton({
+        Text = "Teleport to selection",
+        Func = function()
+            if localplayer and localplayer.Character and teleportobject ~= nil then
+                localplayer.Character:FindFirstChild("HumanoidRootPart").CFrame = CFrame.new(teleportobject.Position)
+            end
+        end,
+        DoubleClick = false,
+        Visible = true
+    })
+
+    refreshdropdown = loottab:AddButton({
+        Text = "Refresh list",
+        Func = function()
+            teleportobject = nil
+            options.lootobjects:SetValues({})
+            getloot()
+            options.lootobjects:SetValues(loot)
+        end,
+        DoubleClick = false,
+        Visible = true
+    })
+
+    loottab:AddDivider()
+
+    saveoldcframe = loottab:AddButton({
+        Text = "Save current position",
+        Func = function()
+            if localplayer and localplayer.Character then
+                ogcframe = localplayer.Character:FindFirstChild("HumanoidRootPart").CFrame
+            end
+        end,
+        DoubleClick = false,
+        Visible = true
+    })
+
+    teleportooldcframe = loottab:AddButton({
+        Text = "Return to saved position",
+        Func = function()
+            if localplayer and localplayer.Character and ogcframe then
+                localplayer.Character:FindFirstChild("HumanoidRootPart").CFrame = ogcframe
+            end
+        end,
+        DoubleClick = false,
+        Visible = true
+    })
+end
+
+do
+    local ammotab = itemteleports:AddTab("Ammo")
+    local teleportobject
+    local ammo = {}
+
+    local function getloot()
+        table.clear(ammo)
+
+        for _,v in ammofolder:GetChildren() do
+            if v and v.Name then
+                local uid = v.Name .. v:GetDebugId()
+                table.insert(ammo, uid)
+            end
+        end
+    end
+
+    ammotab:AddDropdown('ammoobjects',{
+		Values = ammo,
+		Default = ammo[1] or "None",
+		Multi = false,
+		Text = "Ammo box",
+		Callback = function(v)
+            for _,l in ammofolder:GetChildren() do
+                if string.find(v, l.Name) then
+                    teleportobject = l
+                end
+            end
+		end
+	})
+
+    ammoteleport = ammotab:AddButton({
+        Text = "Teleport to selection",
+        Func = function()
+            if localplayer and localplayer.Character and teleportobject ~= nil then
+                localplayer.Character:FindFirstChild("HumanoidRootPart").CFrame = CFrame.new(teleportobject.Position)
+            end
+        end,
+        DoubleClick = false,
+        Visible = true
+    })
+
+    refreshdropdown = ammotab:AddButton({
+        Text = "Refresh list",
+        Func = function()
+            teleportobject = nil
+            options.ammoobjects:SetValues({})
+            getloot()
+            options.ammoobjects:SetValues(ammo)
+        end,
+        DoubleClick = false,
+        Visible = true
+    })
+
+    ammotab:AddDivider()
+
+    saveoldcframe = ammotab:AddButton({
+        Text = "Save current position",
+        Func = function()
+            if localplayer and localplayer.Character then
+                ogcframe = localplayer.Character:FindFirstChild("HumanoidRootPart").CFrame
+            end
+        end,
+        DoubleClick = false,
+        Visible = true
+    })
+
+    teleportooldcframe = ammotab:AddButton({
+        Text = "Return to saved position",
+        Func = function()
+            if localplayer and localplayer.Character and ogcframe then
+                localplayer.Character:FindFirstChild("HumanoidRootPart").CFrame = ogcframe
+            end
+        end,
+        DoubleClick = false,
+        Visible = true
+    })
+end
+
+do
+    local vehicletab = itemteleports:AddTab("Vehicles")
+    local teleportobject
+    local vehicles = {}
+
+    local function getloot()
+        table.clear(vehicles)
+
+        for _,v in vehiclefolder:GetChildren() do
+            if v and v.Name then
+                local uid = v.Name .. v:GetDebugId()
+                table.insert(vehicles, uid)
+            end
+        end
+    end
+
+    vehicletab:AddDropdown('vehicleobjects',{
+		Values = vehicles,
+		Default = vehicles[1] or "None",
+		Multi = false,
+		Text = "Vehicle",
+		Callback = function(v)
+            for _,l in vehiclefolder:GetChildren() do
+                if string.find(v, l.Name) then
+                    teleportobject = l
+                end
+            end
+		end
+	})
+
+    vehicleteleport = vehicletab:AddButton({
+        Text = "Teleport to selection",
+        Func = function()
+            if localplayer and localplayer.Character and teleportobject ~= nil then
+                localplayer.Character:FindFirstChild("HumanoidRootPart").CFrame = CFrame.new(teleportobject:GetPivot().Position)
+            end
+        end,
+        DoubleClick = false,
+        Visible = true
+    })
+
+    refreshdropdown = vehicletab:AddButton({
+        Text = "Refresh list",
+        Func = function()
+            teleportobject = nil
+            options.vehicleobjects:SetValues({})
+            getloot()
+            options.vehicleobjects:SetValues(vehicles)
+        end,
+        DoubleClick = false,
+        Visible = true
+    })
+
+    vehicletab:AddDivider()
+
+    saveoldcframe = vehicletab:AddButton({
+        Text = "Save current position",
+        Func = function()
+            if localplayer and localplayer.Character then
+                ogcframe = localplayer.Character:FindFirstChild("HumanoidRootPart").CFrame
+            end
+        end,
+        DoubleClick = false,
+        Visible = true
+    })
+
+    teleportooldcframe = vehicletab:AddButton({
+        Text = "Return to saved position",
+        Func = function()
+            if localplayer and localplayer.Character and ogcframe then
+                localplayer.Character:FindFirstChild("HumanoidRootPart").CFrame = ogcframe
+            end
+        end,
+        DoubleClick = false,
+        Visible = true
+    })
+end
+
+do
+    local selectedpoi = pois.Spawn or nil
+
+    poiteleports:AddDropdown('pois',{
+		Values = poinames,
+		Default = poinames[1] or "None",
+		Multi = false,
+		Text = "Destination",
+		Callback = function(v)
+            selectedpoi = pois[v]
+		end
+	})
+
+    poiteleport = poiteleports:AddButton({
+        Text = "Teleport to selection",
+        Func = function()
+            if localplayer and localplayer.Character and selectedpoi ~= nil then
+                localplayer.Character:FindFirstChild("HumanoidRootPart").CFrame = selectedpoi
+            end
+        end,
+        DoubleClick = false,
+        Visible = true
+    })
+
+    poiteleports:AddDivider()
+
+    saveoldcframe = poiteleports:AddButton({
+        Text = "Save current position",
+        Func = function()
+            if localplayer and localplayer.Character then
+                ogcframe = localplayer.Character:FindFirstChild("HumanoidRootPart").CFrame
+            end
+        end,
+        DoubleClick = false,
+        Visible = true
+    })
+
+    teleportooldcframe = poiteleports:AddButton({
+        Text = "Return to saved position",
+        Func = function()
+            if localplayer and localplayer.Character and ogcframe then
+                localplayer.Character:FindFirstChild("HumanoidRootPart").CFrame = ogcframe
+            end
+        end,
+        DoubleClick = false,
+        Visible = true
+    })
+end
+
+do
+    local movement = tabs.main:AddLeftGroupbox("Movement")
+    local jumppower = 20
+    local walkspeed = 18
+
+    movement:AddToggle('walkspeedoverride',{
+        Default = false,
+        Text = "Override walk speed",
+        Callback = function(v)
+            options.walkspeed:SetVisible(v)
+
+            if v then
+                walkspeedcon = runserv.Heartbeat:Connect(function()
+                    if localplayer and localplayer.Character then
+                        local hum = localplayer and localplayer.Character and localplayer.Character:FindFirstChildOfClass("Humanoid")
+
+                        if hum and hum.WalkSpeed and hum.WalkSpeed ~= walkspeed then
+                            hum.WalkSpeed = walkspeed
+                        end
+                    end
+                end)
+            else
+                if walkspeedcon then
+                    walkspeedcon:Disconnect()
+                    walkspeedcon = nil
+                end
+            end
+        end
+    })
+    addSlider(movement, 'walkspeed',{
+        Min = 1,
+        Max = 500,
+        Rounding = 0,
+        Default = walkspeed,
+        Compact = true,
+        Text = "Walk speed (studs/s)",
+        Visible = false,
+        Callback = function(v) 
+            walkspeed = v
+        end
+    })
+
+    movement:AddToggle('jumppoweroverride',{
+        Default = false,
+        Text = "Override jump power",
+        Callback = function(v)
+            options.jumppower:SetVisible(v)
+            
+            if v then
+                jumppowercon = runserv.Heartbeat:Connect(function()
+                    if localplayer and localplayer.Character then
+                        local hum = localplayer and localplayer.Character and localplayer.Character:FindFirstChildOfClass("Humanoid")
+
+                        if hum and hum.JumpPower and hum.JumpPower ~= jumppower then
+                            hum.JumpPower = jumppower
+                        end
+                    end
+                end)
+            else
+                if jumppowercon then
+                    jumppowercon:Disconnect()
+                    jumppowercon = nil
+                end
+            end
+        end
+    })
+    addSlider(movement, 'jumppower',{
+        Min = 1,
+        Max = 350,
+        Rounding = 0,
+        Default = jumppower,
+        Compact = true,
+        Text = "Jump power",
+        Visible = false,
+        Callback = function(v) 
+            jumppower = v
+        end
+    })
+end
+
+misc:AddToggle('staffdetector',{
+    Default = false,
+    Text =  "Staff notifications",
+    Tooltip = "Notify when a staff member is present or joins the server.",
+    Callback = function(v)
+        if v then
+            staffdetectorcon = game:GetService("Players").PlayerAdded:Connect(function(p) 
+                if p then
+                    local rank = p:GetRoleInGroup(10668871)
+
+                    if rank == "Guest" then return end
+                    if rank == "Verified" then return end
+                    if rank == "Influencer" then return end
+
+                    if rank then
+                        local msg = "staff joined " .. "(" .. p.Name .. ", " .. rank ..")"
+
+                        if msg then
+                            library:Notify({
+                                Title = "Staff notifications",
+                                Description = msg,
+                                Time = 5,
+                            })
+                        end
+                    end
+                end
+            end)
+
+            for _,p in game:GetService("Players"):GetPlayers() do
+                if p then
+                    local rank = p:GetRoleInGroup(10668871)
+
+                    if rank == "Guest" then return end
+                    if rank == "Verified" then return end
+                    if rank == "Influencer" then return end
+
+                    if rank then
+                        local msg = "staff found " .. "(" .. p.Name .. ", " .. rank ..")"
+
+                        if msg then
+                            library:Notify({
+                                Title = "Staff notifications",
+                                Description = msg,
+                                Time = 5,
+                            })
+                        end
+                    end
+                end
+            end
+        else
+            if staffdetectorcon then
+                staffdetectorcon:Disconnect()
+                staffdetectorcon = nil
+            end
+        end
+    end
+})
+
+do
+    local groups = {}
+    local black = Color3.new(0, 0, 0)
+    local white = Color3.new(1, 1, 1)
+    local outlines = create("Folder", workspace, {Name = "AniphobiaHighlights"})
+
+    local function category(id, tint, source, living, placement)
+        local tabs = placement and placementVisuals or objectvisuals
+        local group = tabs:AddTab(placement or (id:sub(1, 1):upper() .. id:sub(2)))
+        local cfg = {source = source, entries = {}, id = id, placement = placement}
+        table.insert(groups, cfg)
+        local toggle, slider, color, choice = controls(group, cfg, id)
+        toggle("esp", "Enable " .. id .. " ESP", false)
+        slider("range", "Range (studs, 0 = unlimited)", placement and 0 or (living and 1500 or 600), 0, 10000)
+        slider("limit", "Max targets (nearest first)", living and 50 or 30, 1, 150)
+        if not placement then toggle("hideDead", "Hide dead or destroyed targets", living) end
+        group:AddDivider()
+        toggle("chams", "Highlight models (chams)", true)
+        color("color", "Fill color", tint)
+        slider("esptrans", "Fill transparency", 0.65, 0, 1, 2)
+        color("edge", "Outline color", tint)
+        slider("edgeTrans", "Outline transparency", 0.05, 0, 1, 2)
+        toggle("through", "Show highlights through walls", true)
+        group:AddDivider()
+        toggle("box", "Show bounding boxes", living or placement ~= nil)
+        choice("boxStyle", "Box style", {"full", "corners"}, "corners")
+        color("boxColor", "Box color", tint)
+        slider("width", "Box thickness (px)", 2, 1, 5)
+        slider("boxTrans", "Box transparency", 0, 0, 1, 2)
+        group:AddDivider()
+        toggle("names", "Show names", true)
+        if id == "player" then
+            choice("nameMode", "Name format", {"username", "display name", "both"}, "username")
+        end
+        toggle("distance", "Show distance", true)
+        color("textColor", "Label color", placement and tint or white)
+        slider("textSize", "Text size (px)", 14, 10, 24)
+        toggle("shadow", "Outline text", true)
+        if placement then
+            cfg.hpText, cfg.hpBar = false, false
+            return
+        end
+        group:AddDivider()
+        toggle("hpText", "Show health values", living)
+        toggle("hpBar", "Show health bar", living)
+        choice("format", "Health display", {"current / max", "percent", "current"}, "current / max")
+        choice("barSide", "Health bar side", {"left", "right"}, "left")
+        slider("barWidth", "Bar width (px)", 4, 2, 10)
+        color("low", "Low health color", Color3.fromRGB(255, 80, 67))
+        color("high", "Full health color", Color3.fromRGB(80, 242, 143))
+    end
+
+    category("waifu", Color3.fromRGB(255, 93, 112), waifus, true)
+    category("player", Color3.fromRGB(51, 224, 207), nil, true)
+    category("loot", Color3.fromRGB(121, 234, 81), function()
+        if not lootfolder or not lootfolder:IsDescendantOf(workspace) then
+            lootfolder = workspace:FindFirstChild("LootItems", true)
+        end
+        return lootfolder
+    end, false)
+    category("ammo", Color3.fromRGB(253, 196, 80), function()
+        return workspace:FindFirstChild("AmmoBoxes")
+    end, false)
+    category("vehicle", Color3.fromRGB(114, 151, 255), function()
+        return workspace:FindFirstChild("Vehicles")
+    end, false)
+    category("key", Color3.fromRGB(255, 220, 80), function()
+        return workspace:FindFirstChild("KeyPlacements")
+    end, false, "Key")
+    category("code", Color3.fromRGB(101, 216, 255), function()
+        return workspace:FindFirstChild("CodePlacements")
+    end, false, "Code")
+
+    local function readNumber(obj, field)
+        local value = obj:GetAttribute(field)
+        if type(value) == "number" then return value end
+        local child = obj:FindFirstChild(field)
+        if child and (child:IsA("NumberValue") or child:IsA("IntValue")) then
+            return child.Value
+        end
+    end
+
+    local function health(obj)
+        local hum = obj:FindFirstChildOfClass("Humanoid")
+        if hum then return hum.Health, hum.MaxHealth end
+        return readNumber(obj, "Health"), readNumber(obj, "MaxHealth")
+    end
+
+    local function healthLabel(hp, maximum, ratio, format)
+        if ratio and format == "percent" then return math.round(100 * ratio) .. "%" end
+        if ratio and format == "current / max" then
+            return math.ceil(hp) .. " / " .. math.ceil(maximum) .. " HP"
+        end
+        return math.ceil(hp) .. " HP"
+    end
+
+    local function displayName(entry, cfg)
+        if cfg.placement then return cfg.placement end
+        local player = entry.player
+        if not player then return entry.obj.Name end
+        if cfg.nameMode == "display name" then return player.DisplayName end
+        if cfg.nameMode == "both" then return player.DisplayName .. " (@" .. player.Name .. ")" end
+        return player.Name
+    end
+
+    local function frame(parent, name, z)
+        return create("Frame", parent, {
+            Name = name, BorderSizePixel = 0, BackgroundTransparency = 1, ZIndex = z or 1,
+        })
+    end
+
+    local function label(parent, name, y, anchor)
+        return create("TextLabel", parent, {
+            Name = name, AnchorPoint = Vector2.new(0.5, anchor),
+            Position = UDim2.new(0.5, 0, y, y == 0 and -3 or 3),
+            Size = UDim2.fromOffset(400, 24), Font = Enum.Font.GothamMedium,
+            TextStrokeColor3 = black, BackgroundTransparency = 1, Text = "", ZIndex = 3,
+        })
+    end
+
+    local function newPanel(entry)
+        local panel = frame(overlay, entry.obj.Name)
+        entry.panel = panel
+        entry.title = label(panel, "Name", 0, 1)
+        entry.info = label(panel, "Details", 1, 0)
+        entry.track = frame(panel, "Health", 2)
+        entry.track.BackgroundColor3, entry.track.BackgroundTransparency = black, 0.15
+        entry.fill = frame(entry.track, "Fill")
+        entry.fill.AnchorPoint = Vector2.new(0, 1)
+        entry.fill.Position = UDim2.new(0, 1, 1, -1)
+        entry.fill.BackgroundTransparency = 0
+    end
+
+    local function drawBox(entry, cfg)
+        if not cfg.box then
+            if entry.box then entry.box.Visible = false end
+            return
+        end
+        if not entry.box then
+            entry.box = frame(entry.panel, "Box")
+            entry.box.Size = UDim2.fromScale(1, 1)
+            entry.segments = {}
+            for x = 0, 1 do
+                for y = 0, 1 do
+                    local function segment()
+                        local line = frame(entry.box, "Edge")
+                        line.AnchorPoint = Vector2.new(x, y)
+                        line.Position = UDim2.fromScale(x, y)
+                        table.insert(entry.segments, line)
+                    end
+                    segment()
+                    segment()
+                end
+            end
+        end
+        entry.box.Visible = true
+        local length = cfg.boxStyle == "full" and 0.5 or 0.25
+        for i, line in entry.segments do
+            line.Size = i % 2 == 1 and UDim2.new(length, 0, 0, cfg.width)
+                or UDim2.new(0, cfg.width, length, 0)
+            line.BackgroundColor3, line.BackgroundTransparency = cfg.boxColor, cfg.boxTrans
+        end
+    end
+
+    local function drawPanel(entry, cfg, x, y, w, h)
+        if not entry.panel then newPanel(entry) end
+        local panel = entry.panel
+        panel.Position, panel.Size = UDim2.fromOffset(x, y), UDim2.fromOffset(w, h)
+        panel.Visible = true
+        if entry.panelRevision == cfg.revision and not entry.dirty then return end
+        if entry.panelRevision ~= cfg.revision then drawBox(entry, cfg) end
+        entry.panelRevision, entry.dirty = cfg.revision, false
+        local hp, maximum = entry.hp, entry.maximum
+        local ratio = hp and maximum and maximum > 0 and math.clamp(hp / maximum, 0, 1) or nil
+        local tint = ratio and cfg.low:Lerp(cfg.high, ratio) or cfg.textColor
+        entry.track.Visible = cfg.hpBar and ratio ~= nil
+        if entry.track.Visible then
+            local right = cfg.barSide == "right"
+            entry.track.Position = UDim2.new(right and 1 or 0, right and 3 or -cfg.barWidth - 5, 0, 0)
+            entry.track.Size = UDim2.new(0, cfg.barWidth + 2, 1, 0)
+            entry.fill.Size = UDim2.new(0, cfg.barWidth, ratio, -2 * ratio)
+            entry.fill.BackgroundColor3 = tint
+        end
+        local title, info = entry.title, entry.info
+        title.Visible = cfg.names
+        if cfg.names then title.Text = displayName(entry, cfg) end
+        title.TextColor3 = cfg.textColor
+        local hasHP = cfg.hpText and hp ~= nil
+        local text = hasHP and healthLabel(hp, maximum, ratio, cfg.format) or ""
+        if cfg.distance then
+            text ..= (hasHP and "   " or "") .. entry.distance .. " st"
+        end
+        info.Visible, info.Text = text ~= "", text
+        info.TextColor3 = hasHP and tint or cfg.textColor
+        title.TextSize, info.TextSize = cfg.textSize, cfg.textSize
+        local alpha = cfg.shadow and 0.15 or 1
+        title.TextStrokeTransparency, info.TextStrokeTransparency = alpha, alpha
+    end
+
+    -- Project all eight corners so rotated models and individual parts both fit.
+    local function bounds(camera, obj)
+        local cf, size
+        if obj:IsA("Model") then
+            cf, size = obj:GetBoundingBox()
+        else
+            cf, size = obj.CFrame, obj.Size
+        end
+        local left, top, right, bottom = math.huge, math.huge, -math.huge, -math.huge
+        local half = size / 2
+        for x = -1, 1, 2 do
+            for y = -1, 1, 2 do
+                for z = -1, 1, 2 do
+                    local point = camera:WorldToViewportPoint(cf * Vector3.new(half.X*x, half.Y*y, half.Z*z))
+                    if point.Z <= 0.05 then return end
+                    left, top = math.min(left, point.X), math.min(top, point.Y)
+                    right, bottom = math.max(right, point.X), math.max(bottom, point.Y)
+                end
+            end
+        end
+        if right < 0 or bottom < 0 or left > camera.ViewportSize.X or top > camera.ViewportSize.Y then return end
+        local w, h = math.max(12, math.ceil(right - left)), math.max(12, math.ceil(bottom - top))
+        return math.round((left + right - w)/2), math.round((top + bottom - h)/2), w, h
+    end
+
+    local function clearEntry(entry)
+        if entry.highlight then entry.highlight:Destroy() end
+        if entry.panel then entry.panel:Destroy() end
+    end
+
+    local function refreshGroup(cfg, origin)
+        local candidates = {}
+        local function consider(obj, player)
+            if not obj or not obj:IsDescendantOf(workspace) then return end
+            local target = obj
+            if cfg.placement then
+                -- Identically named placements are empty until a child appears.
+                local children = obj:GetChildren()
+                if #children == 0 then return end
+                -- Prefer the pickup itself. A prompt or attachment uses its host part.
+                for _, child in children do
+                    if child:IsA("BasePart") or (child:IsA("Model") and child:FindFirstChildWhichIsA("BasePart", true)) then
+                        target = child
+                        break
+                    end
+                end
+            end
+            if not target:IsA("BasePart") and not target:IsA("Model") then
+                target = obj:FindFirstChildWhichIsA("BasePart", true)
+            end
+            if not target then return end
+            if target:IsA("Model") and not target:FindFirstChildWhichIsA("BasePart", true) then return end
+            local distance = (target:GetPivot().Position - origin).Magnitude
+            if cfg.range > 0 and distance > cfg.range then return end
+            local hp, maximum
+            if not cfg.placement then hp, maximum = health(obj) end
+            if cfg.hideDead and hp and hp <= 0 then return end
+            local entry = cfg.entries[obj] or {obj = obj, player = player}
+            local rounded = math.round(distance)
+            if entry.hp ~= hp or entry.maximum ~= maximum or entry.distance ~= rounded or entry.name ~= obj.Name then
+                entry.dirty = true
+            end
+            entry.target, entry.distance, entry.name = target, rounded, obj.Name
+            entry.sortDistance = distance
+            entry.hp, entry.maximum = hp, maximum
+            table.insert(candidates, entry)
+        end
+        if cfg.id == "player" then
+            for _, player in players:GetPlayers() do
+                if player ~= localplayer then consider(player.Character, player) end
+            end
+        else
+            local folder = cfg.source()
+            if folder then
+                for _, child in folder:GetChildren() do consider(child) end
+            end
+        end
+        table.sort(candidates, function(a, b) return a.sortDistance < b.sortDistance end)
+        local keep = {}
+        for i = 1, math.min(cfg.limit, #candidates) do
+            local entry = candidates[i]
+            keep[entry.obj] = entry
+        end
+        for obj, entry in cfg.entries do
+            if not keep[obj] then clearEntry(entry) end
+        end
+        cfg.entries = keep
+    end
+
+    local function drawEntry(entry, cfg, camera)
+        if cfg.chams and (entry.chamRevision ~= cfg.revision or entry.adornee ~= entry.target) then
+            local highlight = entry.highlight or create("Highlight", outlines, {})
+            entry.highlight = highlight
+            entry.chamRevision, entry.adornee = cfg.revision, entry.target
+            highlight.Adornee = entry.target
+            highlight.DepthMode = cfg.through and Enum.HighlightDepthMode.AlwaysOnTop or Enum.HighlightDepthMode.Occluded
+            highlight.FillColor, highlight.FillTransparency = cfg.color, cfg.esptrans
+            highlight.OutlineColor, highlight.OutlineTransparency = cfg.edge, cfg.edgeTrans
+        elseif not cfg.chams and entry.highlight then
+            entry.highlight:Destroy()
+            entry.highlight, entry.adornee = nil, nil
+        end
+        if cfg.box or cfg.names or cfg.distance or (entry.hp and (cfg.hpBar or cfg.hpText)) then
+            local x, y, w, h = bounds(camera, entry.target)
+            if x then
+                drawPanel(entry, cfg, x, y, w, h)
+                return
+            end
+        end
+        if entry.panel then entry.panel.Visible = false end
+    end
+
+    local function clearGroup(cfg)
+        for _, entry in cfg.entries do clearEntry(entry) end
+        table.clear(cfg.entries)
+        cfg.active = false
+    end
+
+    -- Refresh membership and health at 5 Hz, project moving objects at frame rate.
+    local elapsed = 0
+    local render = runserv.RenderStepped:Connect(function(dt)
+        local camera = workspace.CurrentCamera
+        if not camera then
+            for _, cfg in groups do
+                if cfg.active then clearGroup(cfg) end
+            end
+            return
+        end
+        elapsed += dt
+        local refresh = elapsed >= 0.2
+        if refresh then elapsed = 0 end
+        local char = localplayer.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        local origin = root and root.Position or camera.CFrame.Position
+        for _, cfg in groups do
+            if not cfg.esp then
+                if cfg.active then clearGroup(cfg) end
+                continue
+            end
+            if refresh or not cfg.active then
+                refreshGroup(cfg, origin)
+                cfg.active = true
+            end
+            for obj, entry in cfg.entries do
+                if obj.Parent and entry.target.Parent then
+                    drawEntry(entry, cfg, camera)
+                else
+                    clearEntry(entry)
+                    cfg.entries[obj] = nil
+                end
+            end
+        end
+    end)
+    stopESP = function()
+        render:Disconnect()
+        for _, cfg in groups do clearGroup(cfg) end
+        outlines:Destroy()
+    end
+end
+
+do
+    worldvisuals:AddToggle('lighthingoverride',{
+        Default = false,
+        Text = "Override world lighting",
+        Callback = function(v)
+            if v then
+                lightingcon = runserv.Heartbeat:Connect(function()
+                    lighting.Ambient = newlighting.Ambient
+                    lighting.OutdoorAmbient = newlighting.OutdoorAmbient
+                    lighting.Brightness = newlighting.Brightness
+                    lighting.ClockTime = newlighting.ClockTime
+                    lighting.FogColor = newlighting.FogColor
+                    lighting.FogStart = newlighting.FogStart
+                    lighting.FogEnd = newlighting.FogEnd
+                    lighting.GlobalShadows = newlighting.GlobalShadows
+                    lighting.ColorShift_Top = newlighting.ColorShift_Top
+                    lighting.ColorShift_Bottom = newlighting.ColorShift_Bottom
+                    lighting.EnvironmentDiffuseScale = newlighting.EnvironmentDiffuseScale
+                    lighting.EnvironmentSpecularScale = newlighting.EnvironmentSpecularScale
+                    lighting.ShadowSoftness = newlighting.ShadowSoftness
+                end)
+            else
+                if lightingcon then
+                    lightingcon:Disconnect()
+                    lightingcon = nil
+                end
+
+                lighting.Ambient = oldlighting.Ambient
+                lighting.OutdoorAmbient = oldlighting.OutdoorAmbient
+                lighting.Brightness = oldlighting.Brightness
+                lighting.ClockTime = oldlighting.ClockTime
+                lighting.FogColor = oldlighting.FogColor
+                lighting.FogStart = oldlighting.FogStart
+                lighting.FogEnd = oldlighting.FogEnd
+                lighting.GlobalShadows = oldlighting.GlobalShadows
+                lighting.ColorShift_Top = oldlighting.ColorShift_Top
+                lighting.ColorShift_Bottom = oldlighting.ColorShift_Bottom
+                lighting.EnvironmentDiffuseScale = oldlighting.EnvironmentDiffuseScale
+                lighting.EnvironmentSpecularScale = oldlighting.EnvironmentSpecularScale
+                lighting.ShadowSoftness = oldlighting.ShadowSoftness
+            end
+        end
+    })
+
+    worldvisuals:AddDivider()
+
+    worldvisuals:AddLabel('Ambient'):AddColorPicker('Ambient',{
+        Title = "Ambient",
+        Default = oldlighting.Ambient,
+        Callback = function(v)
+            newlighting.Ambient = v
+        end
+    })
+
+    worldvisuals:AddLabel('Outdoor ambient color'):AddColorPicker('OutdoorAmbient',{
+        Title = "Outdoor ambient color",
+        Default =  oldlighting.OutdoorAmbient,
+        Callback = function(v)
+            newlighting.OutdoorAmbient = v
+        end
+    })
+
+    addSlider(worldvisuals, 'Brightness',{
+        Min = 0,
+        Max = 10,
+        Rounding = 1,
+        Default = oldlighting.Brightness,
+        Compact = true,
+        Text = "Brightness",
+        Callback = function(v) 
+            newlighting.Brightness = v
+        end
+    })
+
+    addSlider(worldvisuals, 'ClockTime',{
+        Min = 0,
+        Max = 24,
+        Rounding = 1,
+        Default = oldlighting.ClockTime,
+        Compact = true,
+        Text = "Time of day (hours)",
+        Callback = function(v) 
+            newlighting.ClockTime = v
+        end
+    })
+
+    worldvisuals:AddLabel('Fog color'):AddColorPicker('FogColor',{
+        Title = "Fog color",
+        Default =  oldlighting.FogColor,
+        Callback = function(v)
+            newlighting.FogColor = v
+        end
+    })
+
+    addSlider(worldvisuals, 'FogStart',{ -- game uses culling so doesnt rlly make a difference
+        Min = 0,
+        Max = 9999,
+        Rounding = 0,
+        Default = oldlighting.FogStart,
+        Compact = true,
+        Text = "Fog start (studs)",
+        Callback = function(v) 
+            newlighting.FogStart = v
+        end
+    })
+
+    addSlider(worldvisuals, 'FogEnd',{
+        Min = 0,
+        Max = 9999,
+        Rounding = 0,
+        Default = oldlighting.FogEnd,
+        Compact = true,
+        Text = "Fog end (studs)",
+        Callback = function(v) 
+            newlighting.FogEnd = v
+        end
+    })
+
+    worldvisuals:AddToggle('GlobalShadows',{
+        Default = oldlighting.GlobalShadows,
+        Text = "Enable global shadows",
+        Callback = function(v)
+            newlighting.GlobalShadows = v
+        end
+    })
+
+    worldvisuals:AddLabel('Upper color shift'):AddColorPicker('ColorShift_Top',{
+        Title = "Upper color shift",
+        Default = oldlighting.ColorShift_Top,
+        Callback = function(v)
+            newlighting.ColorShift_Top = v
+        end
+    })
+
+    worldvisuals:AddLabel('Lower color shift'):AddColorPicker('ColorShift_Bottom',{
+        Title = "Lower color shift",
+        Default =  oldlighting.ColorShift_Bottom,
+        Callback = function(v)
+            newlighting.ColorShift_Bottom = v
+        end
+    })
+
+    addSlider(worldvisuals, 'EnvironmentDiffuseScale',{
+        Min = 0,
+        Max = 1,
+        Rounding = 1,
+        Default = oldlighting.EnvironmentDiffuseScale,
+        Compact = true,
+        Text = "Diffuse lighting",
+        Callback = function(v) 
+            newlighting.EnvironmentDiffuseScale = v
+        end
+    })
+
+    addSlider(worldvisuals, 'EnvironmentSpecularScale',{
+        Min = 0,
+        Max = 1,
+        Rounding = 1,
+        Default = oldlighting.EnvironmentSpecularScale,
+        Compact = true,
+        Text = "Reflections",
+        Callback = function(v) 
+            newlighting.EnvironmentSpecularScale = v
+        end
+    })
+
+    addSlider(worldvisuals, 'ShadowSoftness',{
+        Min = 0,
+        Max = 1,
+        Rounding = 1,
+        Default = oldlighting.ShadowSoftness,
+        Compact = true,
+        Text = "Shadow softness",
+        Callback = function(v) 
+            newlighting.ShadowSoftness = v
+        end
+    })
+
+    worldvisuals:AddDivider()
+
+    lightingreset = worldvisuals:AddButton({
+        Text = "Reset lighting",
+        Func = function()
+            options.Ambient:SetValue(oldlighting.Ambient)
+            options.OutdoorAmbient:SetValue(oldlighting.OutdoorAmbient)
+            options.Brightness:SetValue(oldlighting.Brightness)
+            options.ClockTime:SetValue(oldlighting.ClockTime)
+            options.FogColor:SetValue(oldlighting.FogColor)
+            options.FogStart:SetValue(oldlighting.FogStart)
+            options.FogEnd:SetValue(oldlighting.FogEnd)
+            options.GlobalShadows:SetValue(oldlighting.GlobalShadows)
+            options.ColorShift_Top:SetValue(oldlighting.ColorShift_Top)
+            options.ColorShift_Bottom:SetValue(oldlighting.ColorShift_Bottom)
+            options.EnvironmentDiffuseScale:SetValue(oldlighting.EnvironmentDiffuseScale)
+            options.EnvironmentSpecularScale:SetValue(oldlighting.EnvironmentSpecularScale)
+            options.ShadowSoftness:SetValue(oldlighting.ShadowSoftness)
+        end,
+        DoubleClick = false,
+        Visible = true
+    })
+end
+
+library:OnUnload(function()
+    cancelEdit()
+    stopAim()
+    stopESP()
+    overlay:Destroy()
+    stopWeapons()
+
+    if walkspeedcon then
+        walkspeedcon:Disconnect()
+        walkspeedcon = nil
+    end
+
+    if jumppowercon then
+        jumppowercon:Disconnect()
+        jumppowercon = nil
+    end
+
+    if lightingcon then
+        lightingcon:Disconnect()
+        lightingcon = nil
+    end
+
+    if staffdetectorcon then
+        staffdetectorcon:Disconnect()
+        staffdetectorcon = nil
+    end
+
+    if meleeauracon then
+        meleeauracon:Disconnect()
+        meleeauracon = nil
+    end
+
+    lighting.Ambient = oldlighting.Ambient
+    lighting.OutdoorAmbient = oldlighting.OutdoorAmbient
+    lighting.Brightness = oldlighting.Brightness
+    lighting.ClockTime = oldlighting.ClockTime
+    lighting.FogColor = oldlighting.FogColor
+    lighting.FogStart = oldlighting.FogStart
+    lighting.FogEnd = oldlighting.FogEnd
+    lighting.GlobalShadows = oldlighting.GlobalShadows
+    lighting.ColorShift_Top = oldlighting.ColorShift_Top
+    lighting.ColorShift_Bottom = oldlighting.ColorShift_Bottom
+    lighting.EnvironmentDiffuseScale = oldlighting.EnvironmentDiffuseScale
+    lighting.EnvironmentSpecularScale = oldlighting.EnvironmentSpecularScale
+    lighting.ShadowSoftness = oldlighting.ShadowSoftness
+    
+    library.Unloaded = true
+end)
+
+local configgroupbox = tabs.config:AddRightGroupbox("Menu settings")
+
+configgroupbox:AddLabel("Toggle menu key"):AddKeyPicker("menukeybind", { 
+    Default = "Insert", 
+    NoUI = true, 
+    Text = "Toggle menu key" 
+})
+library.ToggleKeybind = options.menukeybind
+
+configgroupbox:AddButton("Unload", function() library:Unload() end)
+
+thememanager:SetLibrary(library)
+savemanager:SetLibrary(library)
+thememanager:SetFolder("aniphobia")
+savemanager:SetFolder('aniphobia')
+savemanager:BuildConfigSection(tabs.config)
+thememanager:ApplyToTab(tabs.config)
+-- Let Linoria finish its deferred slider callbacks before loading user values.
+task.defer(function()
+    if library.Unloaded then return end
+    savemanager:LoadAutoloadConfig()
+    startWeapons()
+end)
