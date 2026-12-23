@@ -544,7 +544,7 @@ do
         Text = "Customize melee weapons", Default = false,
         Callback = function(value)
             enabled = value
-            meleeEditor.select(tool, true)
+            meleeEditor.select(tool, true, true)
         end,
     })
 
@@ -620,6 +620,23 @@ do
         if type(values) == "table" and type(values.meleeCooldown) == "number" then return values end
     end
 
+    -- The handler stores a per-tool entry even while currentMelee is nil.
+    -- Cache the handler only. Selection still validates the actual equipped tool.
+    function meleeEditor.prime(items)
+        if stopped or not filtergc then return end
+        if cachedCharacter == localplayer.Character and cachedState then return end
+        for _, state in filtergc("table", {Keys = {"canBlock"}}) do
+            for _, item in items do
+                local entry = rawget(state, item)
+                local values = type(entry) == "table" and rawget(entry, "configuration")
+                if type(values) == "table" and type(values.meleeCooldown) == "number" then
+                    cachedState, cachedCharacter = state, localplayer.Character
+                    return
+                end
+            end
+        end
+    end
+
     local function findConfig(item)
         if not filtergc then return end
         for _, state in filtergc("table", {Keys = {"currentMelee"}}) do
@@ -631,11 +648,11 @@ do
         end
     end
 
-    function meleeEditor.select(item, force)
+    function meleeEditor.select(item, force, keepState)
         if stopped or (item == tool and not force) then return end
         serial += 1
         local request = serial
-        if force or cachedCharacter ~= localplayer.Character then
+        if (force and not keepState) or cachedCharacter ~= localplayer.Character then
             cachedState, cachedCharacter = nil, localplayer.Character
         end
         if config then
@@ -1208,84 +1225,114 @@ do
         end
     end
 
-    -- Some settings identify their owning tool. Never apply another gun's
-    -- overrides to those tables. Anonymous tables are restored on every swap.
-    local function belongsToEquipped(target)
-        local owner = rawget(target, "Tool")
-        if typeof(owner) == "Instance" and owner:IsA("Tool") then return owner == equipped end
-        local name = rawget(target, "ToolName") or rawget(target, "WeaponName") or rawget(target, "GunName")
-        return type(name) ~= "string" or name == "" or name == profileKey
+    -- Discovery only stores references. Applying a profile is always done later
+    -- for the equipped tool, never while indexing backpack contents.
+    local function newCache()
+        return {records = setmetatable({}, {__mode = "k"}), found = {}}
     end
 
-    local function register(target, kind, settings)
-        if type(target) ~= "table" or snapshots[target] then return end
-        if not belongsToEquipped(target) then return end
-        local record = records[target]
+    local function belongsTo(target, item)
+        local owner = rawget(target, "Tool")
+        if typeof(owner) == "Instance" and owner:IsA("Tool") then return owner == item end
+        local name = rawget(target, "ToolName") or rawget(target, "WeaponName") or rawget(target, "GunName")
+        return type(name) ~= "string" or name == "" or name == item.Name
+    end
+
+    local function register(dest, item, target, kind, settings)
+        if type(target) ~= "table" or snapshots[target] or not belongsTo(target, item) then return end
+        local record = dest.records[target]
         if not record then
             record = {saved = {}}
             snapshots[record.saved] = true
-            records[target] = record
+            dest.records[target] = record
         end
-        record[kind] = true
         if settings then record.settings = settings end
+        if record[kind] then return end
+        record[kind] = true
         if kind == "gun" then
             local animations = rawget(target, "ShotgunPumpinAnimations")
             if type(animations) == "table" then
-                for _, animation in animations do
-                    register(animation, "pump")
-                end
+                for _, animation in animations do register(dest, item, animation, "pump") end
             end
         end
     end
 
-    -- The original GunClient stores live counts separately from its settings.
-    -- Only accept the expected shapes. Leave the function and its references intact.
-    local function registerFire(fn)
+    local function registerFire(batch, fn)
         local settings = debug.getupvalue(fn, 2)
         if type(settings) ~= "table" or not (rawget(settings, "AmmoPerMag") or rawget(settings, "FireRate")) then return end
-        if not belongsToEquipped(settings) then return end
-        register(settings, "gun")
         local config = debug.getupvalue(fn, 1)
-        if type(config) == "table" and type(rawget(config, "Ammo")) == "number" then
-            register(config, "reserve")
-        end
         local live = debug.getupvalue(fn, 3)
-        if type(live) == "table" and (rawget(live, "Mag") or rawget(live, "CurrentFireRate")) then
-            register(live, "live", settings)
+        for item, dest in batch do
+            if not belongsTo(settings, item) then continue end
+            register(dest, item, settings, "gun")
+            if type(config) == "table" and type(rawget(config, "Ammo")) == "number" then
+                register(dest, item, config, "reserve")
+            end
+            if type(live) == "table" and (rawget(live, "Mag") or rawget(live, "CurrentFireRate")) then
+                register(dest, item, live, "live", settings)
+            end
         end
         local extra = debug.getupvalue(fn, 24)
         if type(extra) == "table" and (rawget(extra, "Recoil") or rawget(extra, "Spread")) then
-            register(extra, "accuracy")
+            for item, dest in batch do
+                if belongsTo(settings, item) then register(dest, item, extra, "accuracy") end
+            end
         end
     end
 
-    -- Remember which groups have already been looked up for this tool.
-    -- Accuracy changes don't need live magazine or minigun state.
-    local function discover()
+    -- One query per group for the entire batch, not one per weapon.
+    local function discover(batch, current)
         if not filtergc then return end
-        local found = cache.found
-        local function match(keys, kind)
-            for _, target in filtergc("table", {Keys = keys}) do register(target, kind) end
+        local function match(kind, keys)
+            for _, target in filtergc("table", {Keys = keys}) do
+                for item, dest in batch do register(dest, item, target, kind) end
+            end
+            if current then
+                task.wait()
+                return current()
+            end
+            return true
         end
-        if not found.gun and (weapon.infiniteammo or weapon.instantreload or weapon.rapidfire
+        local function mark(kind)
+            for _, dest in batch do dest.found[kind] = true end
+        end
+        if current or (not cache.found.gun and (weapon.infiniteammo or weapon.instantreload or weapon.rapidfire
             or weapon.instantrev or weapon.hitscan or weapon.customspeed or weapon.nodrop
-            or weapon.customrange or weapon.nobounce) then
-            match({"AmmoCost", "AmmoPerMag"}, "gun")
-            match({"FireRate", "MaximumFireRate"}, "gun")
-            found.gun = true
+            or weapon.customrange or weapon.nobounce)) then
+            if not match("gun", {"AmmoCost", "AmmoPerMag"}) then return end
+            if not match("gun", {"FireRate", "MaximumFireRate"}) then return end
+            mark("gun")
         end
-        if not found.accuracy and (weapon["no recoil"] or weapon["no spread"] or weapon.scopesway) then
-            match({"Recoil"}, "accuracy")
-            found.accuracy = true
+        if current or (not cache.found.accuracy and (weapon["no recoil"] or weapon["no spread"] or weapon.scopesway)) then
+            if not match("accuracy", {"Recoil"}) then return end
+            mark("accuracy")
         end
-        if not found.penetration and weapon["infinite penetration"] then
-            match({"PenetrationAmount", "PenetrationDepth", "DamageThroughWall", "IgnoreHumanoids"}, "penetration")
-            found.penetration = true
+        if current or (not cache.found.penetration and weapon["infinite penetration"]) then
+            if not match("penetration", {"PenetrationAmount", "PenetrationDepth", "DamageThroughWall", "IgnoreHumanoids"}) then return end
+            mark("penetration")
         end
-        if not found.sprint and weapon.runwithgun then
-            match({"HoldDownEnabled"}, "sprint")
-            found.sprint = true
+        if current or (not cache.found.sprint and weapon.runwithgun) then
+            if not match("sprint", {"HoldDownEnabled"}) then return end
+            mark("sprint")
         end
+    end
+
+    local function indexRuntime(batch, current)
+        if not (getgc and debug and debug.getinfo and debug.getupvalue) then return end
+        local started = os.clock()
+        for _, fn in getgc(false) do
+            if os.clock() - started >= 0.0015 then
+                task.wait()
+                if not current() then return end
+                started = os.clock()
+            end
+            if type(fn) ~= "function" then continue end
+            local info = debug.getinfo(fn)
+            if info and info.name == "Fire" and string.find(info.short_src or "", "GunClient", 1, true) then
+                pcall(registerFire, batch, fn)
+            end
+        end
+        for _, dest in batch do dest.found.runtime = true end
     end
 
     local recoilFields = {
@@ -1466,36 +1513,16 @@ do
     end
 
     local function resolveRuntime()
-        if not (getgc and debug and debug.getinfo and debug.getupvalue) then return end
         if cache.found.runtime or cache.pending == equipSerial or not needsRuntime() then return end
-        local serial = equipSerial
-        cache.pending = serial
+        local serial, dest, item = equipSerial, cache, equipped
+        local function current()
+            return not stopped and serial == equipSerial and needsRuntime()
+        end
+        dest.pending = serial
         task.defer(function()
-            if stopped or serial ~= equipSerial then return end
-            if not needsRuntime() then
-                cache.pending = nil
-                return
-            end
-            -- Only functions are needed here. Split the first lookup across frames.
-            local started = os.clock()
-            for _, fn in getgc(false) do
-                if os.clock() - started >= 0.0015 then
-                    task.wait()
-                    if stopped or serial ~= equipSerial then return end
-                    if not needsRuntime() then
-                        cache.pending = nil
-                        return
-                    end
-                    started = os.clock()
-                end
-                if type(fn) ~= "function" then continue end
-                local info = debug.getinfo(fn)
-                if info and info.name == "Fire" and string.find(info.short_src or "", "GunClient", 1, true) then
-                    pcall(registerFire, fn)
-                end
-            end
-            cache.found.runtime, cache.pending = true, nil
-            applyAll(false)
+            if current() then indexRuntime({[item] = dest}, current) end
+            if dest.pending == serial then dest.pending = nil end
+            if current() then applyAll(false) end
         end)
     end
 
@@ -1513,9 +1540,9 @@ do
                 applyAll(true)
                 return
             end
-            if scanNeeded then discover() end
+            if scanNeeded and not cache.warming then discover({[equipped] = cache}) end
             applyAll(false)
-            if scanNeeded then resolveRuntime() end
+            if scanNeeded and not cache.warming then resolveRuntime() end
         end)
     end
 
@@ -1636,8 +1663,9 @@ do
         if not equipped then return end
         equipSerial += 1
         applyAll(true)
-        table.clear(records)
-        table.clear(cache.found)
+        cache = newCache()
+        toolCache[equippedClient] = cache
+        records = cache.records
         schedule(true)
     end)
 
@@ -1712,6 +1740,64 @@ do
     })
     profileGroup:AddLabel("Right-click a slider to type. Enter applies, Esc cancels.", true)
 
+    -- Collect new clients once, including tools added after loading. Returning
+    -- an already cached weapon to the backpack does not launch another scan.
+    local generation = 0
+    local seenMelee = setmetatable({}, {__mode = "k"})
+    local warming, queuedWarm, rerun = false, false, false
+    local function queueBackpack()
+        if stopped or queuedWarm then return end
+        if warming then
+            rerun = true
+            return
+        end
+        queuedWarm = true
+        task.defer(function()
+            queuedWarm = false
+            if stopped then return end
+            local bag = localplayer:FindFirstChildOfClass("Backpack")
+            if not bag then return end
+            local batch, meleeItems = {}, {}
+            for _, item in bag:GetChildren() do
+                if not item:IsA("Tool") then continue end
+                local client = item:FindFirstChild("GunClient")
+                if client then
+                    if not toolCache[client] then
+                        local dest = newCache()
+                        dest.warming = true
+                        batch[item], toolCache[client] = dest, dest
+                    end
+                elseif not seenMelee[item] and item:FindFirstChild("MeleeHitbox") then
+                    seenMelee[item] = true
+                    table.insert(meleeItems, item)
+                end
+            end
+            if not next(batch) and #meleeItems == 0 then return end
+            warming = true
+            local ticket = generation
+            local function current()
+                return not stopped and generation == ticket and bag.Parent == localplayer
+            end
+            local ok, reason = pcall(function()
+                if #meleeItems > 0 then meleeEditor.prime(meleeItems) end
+                if not next(batch) or not current() then return end
+                discover(batch, current)
+                if current() then indexRuntime(batch, current) end
+            end)
+            if not ok then warn("Weapon preload failed: " .. tostring(reason)) end
+            for _, dest in batch do
+                dest.warming = nil
+                if not ok or not next(dest.records) then table.clear(dest.found) end
+                if dest == cache and current() then schedule(true) end
+            end
+            warming = false
+            if rerun then
+                rerun = false
+                queueBackpack()
+            end
+        end)
+    end
+
     local function selectEquipped()
         if stopped then return end
         local char = localplayer.Character
@@ -1736,9 +1822,9 @@ do
         profileKey = gun and gun.Name
         -- Weak client keys also invalidate the lookup when GunClient is replaced.
         local previous = client and toolCache[client]
-        local cold = gun and (not previous or not next(previous.records))
+        local cold = gun and (not previous or (not previous.warming and not next(previous.records)))
         if cold or not gun then
-            cache = {records = setmetatable({}, {__mode = "k"}), found = {}}
+            cache = newCache()
             if client then toolCache[client] = cache end
         else
             cache = previous
@@ -1772,13 +1858,16 @@ do
     local function watchCharacter(char)
         if connections.added then connections.added:Disconnect() end
         if connections.removed then connections.removed:Disconnect() end
+        generation += 1
         table.clear(toolCache)
+        table.clear(seenMelee)
         equippedClient = nil
         if char then
             connections.added = char.DescendantAdded:Connect(queueSelection)
             connections.removed = char.DescendantRemoving:Connect(queueSelection)
         end
         selectEquipped()
+        queueBackpack()
     end
 
     startWeapons = function()
@@ -1793,6 +1882,17 @@ do
         updateStatus()
         connections.character = localplayer:GetPropertyChangedSignal("Character"):Connect(function()
             watchCharacter(localplayer.Character)
+        end)
+        connections.backpack = localplayer.DescendantAdded:Connect(function(item)
+            if item:IsA("Tool") then
+                local client = item:FindFirstChild("GunClient")
+                if (client and toolCache[client]) or seenMelee[item] then return end
+            elseif item.Name == "GunClient" and toolCache[item] then
+                return
+            end
+            if item:IsA("Backpack") or item:IsA("Tool") or item.Name == "GunClient" or item.Name == "MeleeHitbox" then
+                queueBackpack()
+            end
         end)
         watchCharacter(localplayer.Character)
     end
@@ -2599,8 +2699,10 @@ do
     local original, applied, atmospheres = {}, {}, {}
     local backpack = Enum.CoreGuiType.Backpack
     local previousBackpack
+    -- Uniform ambient light works at night without moving the sun or
+    -- repeatedly triggering the game's day/night transitions.
     local fullbright = {
-        Brightness = 2, ClockTime = 14, GlobalShadows = false,
+        Brightness = 0, GlobalShadows = false,
         Ambient = Color3.new(1, 1, 1), OutdoorAmbient = Color3.new(1, 1, 1),
     }
     local function syncLighting()
@@ -2621,6 +2723,9 @@ do
                 original[name], applied[name] = nil, nil
             end
         end
+    end
+
+    local function syncAtmosphere()
         for atmosphere, saved in atmospheres do
             if not clearFog or atmosphere.Parent ~= lighting then
                 if atmosphere.Density == 0 then atmosphere.Density = saved.Density end
@@ -2654,7 +2759,7 @@ do
 
     lightingGroup:AddToggle("fullbright", {
         Text = "Fullbright", Default = false,
-        Tooltip = "Bright daylight and no shadows. Overrides manual brightness and time.",
+        Tooltip = "Even lighting without shadows. Leaves the day/night clock alone.",
         Callback = function(value)
             bright = value
             syncLighting()
@@ -2666,6 +2771,7 @@ do
         Callback = function(value)
             clearFog = value
             syncLighting()
+            syncAtmosphere()
         end,
     })
     misc:AddToggle("alwaysinventory", {
@@ -2676,18 +2782,26 @@ do
             syncInventory()
         end,
     })
+    -- Apply lighting after the game's frame updates. The slower housekeeping
+    -- timer must never alternate between game lighting and fullbright.
+    local renderName = "AniphobiaWorldLighting"
+    runserv:BindToRenderStep(renderName, Enum.RenderPriority.Last.Value + 1, function()
+        if manual or bright or clearFog then syncLighting() end
+    end)
     local elapsed = 0
     local heartbeat = runserv.Heartbeat:Connect(function(dt)
         elapsed += dt
         if elapsed < 0.15 then return end
         elapsed = 0
-        if manual or bright or clearFog then syncLighting() end
+        if clearFog then syncAtmosphere() end
         if inventory or previousBackpack ~= nil then syncInventory() end
     end)
     stopWorld = function()
+        runserv:UnbindFromRenderStep(renderName)
         heartbeat:Disconnect()
         manual, bright, clearFog, inventory = false, false, false, false
         syncLighting()
+        syncAtmosphere()
         syncInventory()
     end
 
