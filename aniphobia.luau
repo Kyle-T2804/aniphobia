@@ -22,20 +22,23 @@ local window = library:CreateWindow({
 })
 
 local tabs = {
-	main = window:AddTab("Main"),
+    main = window:AddTab("Aim"),
+    guns = window:AddTab("Guns"),
+    melee = window:AddTab("Melee"),
     visuals = window:AddTab("Visuals"),
-    misc = window:AddTab("Miscellaneous"),
+    world = window:AddTab("World"),
     config = window:AddTab("Configs")
 }
 
 local main = tabs.main:AddLeftGroupbox("Targeting")
-local profileGroup = tabs.main:AddRightGroupbox("Weapon profiles")
-local itemteleports = tabs.main:AddRightTabbox()
-local poiteleports = tabs.main:AddRightGroupbox("Location teleport")
+local circleGroup = tabs.main:AddRightGroupbox("Field of view")
+local profileGroup = tabs.guns:AddRightGroupbox("Weapon profiles")
+local itemteleports = tabs.world:AddRightTabbox()
+local poiteleports = tabs.world:AddRightGroupbox("Location teleport")
 local objectvisuals = tabs.visuals:AddLeftTabbox()
 local placementVisuals = tabs.visuals:AddRightTabbox()
-local worldvisuals = tabs.visuals:AddRightGroupbox("World lighting")
-local misc = tabs.misc:AddLeftGroupbox("Notifications")
+local lightingGroup = tabs.world:AddLeftGroupbox("World lighting")
+local misc = tabs.world:AddLeftGroupbox("Notifications")
 
 local lighting = cloneref(game:GetService("Lighting"))
 local runserv = cloneref(game:GetService("RunService"))
@@ -131,7 +134,7 @@ end))
 
 -- Control IDs are stable so saved configurations remain independent per category.
 local function controls(group, state, prefix)
-    state.revision = 0
+    state.revision = state.revision or 0
     local function bind(key, label, default, id)
         state[key] = default
         return prefix .. (id or key), {
@@ -160,7 +163,15 @@ local function controls(group, state, prefix)
         args.Values, args.Multi = values, false
         group:AddDropdown(index, args)
     end
-    return toggle, slider, color, choice
+    local parent = group
+    local function when(key)
+        group = parent
+        if not key then return end
+        group = parent:AddDependencyBox()
+        local id = prefix .. key
+        group:SetupDependencies({{toggles[id], true}})
+    end
+    return toggle, slider, color, choice, when
 end
 
 local function waifus()
@@ -289,21 +300,12 @@ local weapon = {}
 local startWeapons, stopWeapons
 
 do
-    -- An unavailable optional library should not prevent the menu from loading.
-    local loaded, prediction = pcall(function()
-        local source = game:HttpGet("https://raw.githubusercontent.com/7GrandDadPGN/VapeV4ForRoblox/main/src/libraries/prediction.lua")
-        return assert(loadstring(source))()
-    end)
-    if not loaded or type(prediction) ~= "table" or type(prediction.SolveTrajectory) ~= "function" then
-        prediction = nil
-        library:Notify("Prediction unavailable. Using direct aim.")
-    end
-   	local projectilehandler = require(game:GetService("ReplicatedStorage"):FindFirstChild("Modules"):WaitForChild("ProjectileHandler"))
+    local projectilehandler = require(game:GetService("ReplicatedStorage"):FindFirstChild("Modules"):WaitForChild("ProjectileHandler"))
     local getsettings = require(game:GetService("ReplicatedStorage"):FindFirstChild("Modules"):WaitForChild("GetSetting"))
     local ogprojectilesim = projectilehandler.SimulateProjectile
 
     local aim = {}
-    local toggle, slider, color, choice = controls(main, aim, "")
+    local toggle, slider, color, choice, when = controls(main, aim, "")
     toggle("silentaim", "Silent aim", false)
     choice("hitbox", "Target body part", {"Head", "Torso", "HumanoidRootPart"}, "Head")
     choice("silenttype", "Choose target nearest to", {"mouse", "position"}, "mouse")
@@ -312,17 +314,17 @@ do
     toggle("silentvisible", "Require line of sight", false)
     toggle("silentpredict", "Predict motion and bullet drop", true)
     toggle("silentmarker", "Show selected target", false)
+    when("silentmarker")
     color("markercolor", "Target marker color", Color3.fromRGB(255, 207, 90))
-    main:AddDivider()
-    main:AddLabel("Mouse targeting • Field of view")
+    toggle, slider, color, choice, when = controls(circleGroup, aim, "")
     choice("fovcenter", "FOV center", {"cursor", "screen center"}, "cursor")
     slider("silentfov", "Targeting circle size", 30, 1, 180)
     toggle("showfov", "Show FOV circle", false)
+    when("showfov")
     color("fovcolor", "Circle color", Color3.fromRGB(125, 210, 255))
     slider("fovwidth", "Circle thickness (px)", 2, 1, 6)
     slider("fovtrans", "Circle transparency", 0.1, 0, 1, 2)
     slider("fovfill", "Circle fill opacity", 0, 0, 1, 2)
-    main:AddDivider()
 
     local circle = create("Frame", overlay, {
         Name = "FOV", AnchorPoint = Vector2.new(0.5, 0.5), Visible = false,
@@ -413,21 +415,49 @@ do
         end
     end)
 
-    local function getbulletspeed(tool, misc)
-        local settings = getsettings(tool, {ModuleName = misc.ModuleName, ModNames = misc.ModNames, BulletId = misc.BulletId}, nil, nil)
-        if not settings then return end
-
-        if settings.ChargedShotAdvanceEnabled and settings.ChargeAlterTable then
-            local level = misc.ChargeLevel or 1
-            local bulletspeed = settings.ChargeAlterTable.BulletSpeed
-            if bulletspeed then
-                if level == 1 and bulletspeed.Level1 then return bulletspeed.Level1 end
-                if level == 2 and bulletspeed.Level2 then return bulletspeed.Level2 end
-                if level == 3 and bulletspeed.Level3 then return bulletspeed.Level3 end
-            end
+    -- Find the first flight time where a shot at the configured speed can
+    -- meet the moving target. A miss or invalid input falls back to direct aim.
+    local function intercept(origin, target, velocity, speed, acceleration)
+        if type(speed) ~= "number" or not (speed > 0 and speed < math.huge) then return target end
+        local delta = target - origin
+        local distance = delta.Magnitude
+        if distance < 0.001 then return target end
+        local function offset(t)
+            return delta + velocity * t - acceleration * (0.5 * t * t)
         end
+        local lo = 0
+        local hi = math.min(15, distance / (speed + velocity.Magnitude))
+        for _ = 1, 96 do
+            if offset(hi).Magnitude <= speed * hi then
+                for _ = 1, 18 do
+                    local mid = (lo + hi) / 2
+                    if offset(mid).Magnitude > speed * mid then lo = mid else hi = mid end
+                end
+                return origin + offset(hi)
+            end
+            if hi >= 15 then break end
+            lo, hi = hi, math.min(15, hi * 1.08)
+        end
+        return target
+    end
 
-        return settings.BulletSpeed
+    local function predict(tool, misc, origin, target, velocity)
+        local settings = getsettings(tool, {
+            ModuleName = misc.ModuleName, ModNames = misc.ModNames, BulletId = misc.BulletId,
+        }, nil, nil)
+        if not settings then return target end
+        local speed = settings.BulletSpeed
+        local charged = settings.ChargedShotAdvanceEnabled and settings.ChargeAlterTable
+        if charged and type(charged.BulletSpeed) == "table" then
+            speed = charged.BulletSpeed["Level" .. (misc.ChargeLevel or 1)] or speed
+        end
+        -- Explicit acceleration already includes the equipped weapon's drop adjustment.
+        local acceleration = settings.Acceleration
+        if typeof(acceleration) ~= "Vector3" then
+            local gravity = workspace.Gravity * (weapon.nodrop and weapon.gravitypercent / 100 or 1)
+            acceleration = Vector3.new(0, -gravity, 0)
+        end
+        return intercept(origin, target, velocity, speed, acceleration)
     end
 
     local function simulate(v1, tool, v3, bullets, muzzle, v6, misc, replicate)
@@ -442,13 +472,9 @@ do
                     origin = muzzle.WorldPosition or muzzle.Position
                 end
                 local target = part.Position
-                if aim.silentpredict and not weapon.hitscan and misc and prediction then
-                    local speed = getbulletspeed(tool, misc)
-                    if speed and speed > 0 and speed < math.huge then
-                        local gravity = workspace.Gravity * (weapon.nodrop and weapon.gravitypercent / 100 or 1)
-                        target = prediction.SolveTrajectory(origin, speed, gravity, target,
-                            root.AssemblyLinearVelocity, nil, nil, nil, nil) or target
-                    end
+                if aim.silentpredict and not weapon.hitscan and type(misc) == "table" then
+                    local ok, point = pcall(predict, tool, misc, origin, target, root.AssemblyLinearVelocity)
+                    if ok and point then target = point end
                 end
                 local offset = target - origin
                 if offset.Magnitude > 0 then
@@ -470,14 +496,189 @@ do
     end
 end
 
+-- Melee profiles hold only edited fields. The tool's own configuration
+-- supplies the remaining values, including defaults for newly added weapons.
+local meleeEditor = {profiles = {}}
 do
-    main:AddLabel("Melee attacks")
+    local panel = tabs.melee:AddLeftGroupbox("Equipped weapon")
+    local status = panel:AddLabel("Equip a melee weapon.", true)
+    local pages = tabs.melee:AddRightTabbox()
+    local fields, ignore = {}, {}
+    local tool, config, baseline, profile
+    local enabled, syncing, stopped = false, false, false
+    local serial = 0
+
+    local function restore()
+        if not config then return end
+        for key, value in baseline do
+            if profile[key] ~= nil then config[key] = value end
+        end
+    end
+
+    local function refresh()
+        syncing = true
+        for key, control in fields do
+            local supported = config ~= nil and type(baseline[key]) == type(control.Default)
+            control:SetVisible(enabled and supported)
+            if supported then
+                local value = profile[key]
+                if type(value) ~= type(baseline[key]) then value = nil end
+                if type(value) == "number" then value = parseSliderValue(control, tostring(value)) end
+                if value == nil then value = baseline[key] end
+                if enabled and profile[key] ~= nil then config[key] = value end
+                if control.Value ~= value then control:SetValue(value) end
+            end
+        end
+        syncing = false
+        if config then
+            status:SetText(tool.Name .. (enabled and " • Custom settings" or " • Original settings"))
+        elseif not tool then
+            status:SetText("Equip a melee weapon.")
+        end
+    end
+
+    panel:AddToggle("customMelee", {
+        Text = "Customize melee weapons", Default = false,
+        Callback = function(value)
+            if not value then restore() end
+            enabled = value
+            refresh()
+        end,
+    })
+
+    local function field(page, key, label, max, decimals, min)
+        local id = "melee_" .. key
+        table.insert(ignore, id)
+        local function edit(value)
+            if syncing or not enabled or not config or type(value) ~= type(baseline[key]) then return end
+            config[key] = value
+            if value == baseline[key] then profile[key] = nil else profile[key] = value end
+            meleeEditor.profiles[tool.Name] = profile
+            meleeEditor.save()
+        end
+        if max then
+            addSlider(page, id, {
+                Text = label, Default = min or 0, Min = min or 0, Max = max,
+                Rounding = decimals or 0, Compact = true, Visible = false, Callback = edit,
+            })
+            fields[key] = options[id]
+        else
+            page:AddToggle(id, {Text = label, Default = false, Visible = false, Callback = edit})
+            fields[key] = toggles[id]
+        end
+    end
+
+    local strike = pages:AddTab("Strike")
+    field(strike, "canMelee", "Allow melee attacks")
+    field(strike, "meleeAutomatic", "Hold to swing")
+    field(strike, "damage", "Damage", 1000)
+    field(strike, "meleeCooldown", "Swing interval (s)", 10, 2)
+    field(strike, "meleeRange", "Reach (studs)", 100, 1)
+    field(strike, "meleeHitLimit", "Targets per swing", 50)
+    field(strike, "knockback", "Knockback", 100, 1)
+    field(strike, "damageOnTouch", "Damage on contact")
+
+    local effects = pages:AddTab("Effects")
+    field(effects, "lifesteal", "Life steal", 100, 1)
+    field(effects, "critical", "Critical hits")
+    field(effects, "criticalChance", "Critical chance", 100, 1)
+    field(effects, "criticalMultiplier", "Critical multiplier", 10, 2)
+    field(effects, "blunt", "Blunt effect")
+    field(effects, "bluntChance", "Blunt chance", 100, 1)
+    field(effects, "bluntTime", "Blunt duration (s)", 30, 2)
+
+    local guard = pages:AddTab("Guard")
+    field(guard, "canBlock", "Allow blocking")
+    field(guard, "blockTime", "Block duration (s)", 60, 2)
+    field(guard, "blockCooldown", "Block cooldown (s)", 60, 2)
+
+    local throwing = pages:AddTab("Throw")
+    field(throwing, "canThrow", "Allow throwing")
+    field(throwing, "throwPhysics", "Use throw physics")
+    field(throwing, "throwAmount", "Throw count", 100)
+    field(throwing, "throwVelocity", "Throw speed (studs/s)", 1000)
+    field(throwing, "throwCooldown", "Throw cooldown (s)", 30, 2)
+    field(throwing, "refillTime", "Refill time (s)", 60, 2)
+    field(throwing, "lifetime", "Lifetime (s)", 60, 2)
+
+    local blast = pages:AddTab("Blast")
+    field(blast, "explosive", "Enable explosions")
+    field(blast, "explodeOnTouch", "Explode on contact")
+    field(blast, "explosionRadius", "Blast radius (studs)", 100, 1)
+    field(blast, "explodeTime", "Fuse time (s)", 30, 2)
+    savemanager:SetIgnoreIndexes(ignore)
+
+    local function findConfig(item)
+        if not filtergc then return end
+        for _, state in filtergc("table", {Keys = {"currentMelee"}}) do
+            local entry = rawget(state, item)
+            if rawget(state, "currentMelee") == item and type(entry) == "table" then
+                local values = rawget(entry, "configuration")
+                if type(values) == "table" and type(values.meleeCooldown) == "number" then return values end
+            end
+        end
+    end
+
+    function meleeEditor.select(item, force)
+        if stopped or (item == tool and not force) then return end
+        serial += 1
+        local request = serial
+        cancelEdit()
+        restore()
+        tool, config, baseline, profile = item, nil, nil, nil
+        refresh()
+        if not item then return end
+        status:SetText("Reading " .. item.Name .. "…")
+        local function attach(attempt)
+            if stopped or serial ~= request or item.Parent ~= localplayer.Character then return end
+            local ok, values = pcall(findConfig, item)
+            if stopped or serial ~= request or item.Parent ~= localplayer.Character then return end
+            if not ok or not values then
+                if attempt < 3 then
+                    task.delay(0.35, function() attach(attempt + 1) end)
+                else
+                    status:SetText("No melee settings found. Try Refresh.")
+                end
+                return
+            end
+            if table.isfrozen(values) then
+                status:SetText("This weapon's settings are read-only.")
+                return
+            end
+            config, baseline = values, table.clone(values)
+            profile = meleeEditor.profiles[item.Name] or {}
+            refresh()
+        end
+        attach(1)
+    end
+
+    panel:AddButton("Refresh weapon", function() meleeEditor.select(tool, true) end)
+    panel:AddButton({
+        Text = "Reset this weapon", DoubleClick = true,
+        Func = function()
+            if not config then return end
+            restore()
+            meleeEditor.profiles[tool.Name] = nil
+            profile = {}
+            refresh()
+            meleeEditor.save()
+        end,
+    })
+    panel:AddLabel("Edits save per weapon. Only supported fields appear.", true)
+    function meleeEditor.stop()
+        stopped = true
+        restore()
+    end
+end
+
+do
+    local auto = tabs.melee:AddLeftGroupbox("Automatic attacks")
     local melee = game:GetService("ReplicatedStorage"):FindFirstChild("MeleeSystem"):WaitForChild("MeleeEvent")
     local maxdistance = 12
     local cooldown = 0.5
     local lastswing = 0
 
-    main:AddToggle('meleeaura',{
+    auto:AddToggle('meleeaura',{
         Default = false,
         Text = "Auto melee attacks",
         Tooltip = "Automatically attack nearby enemies with an equipped melee weapon.",
@@ -525,7 +726,7 @@ do
         end
     })
 
-    addSlider(main, 'meleeauradistance',{
+    addSlider(auto, 'meleeauradistance',{
         Min = 1,
         Max = 12,
         Rounding = 1,
@@ -538,7 +739,7 @@ do
             maxdistance = v
         end
     })
-    addSlider(main, 'meleeauracooldown',{
+    addSlider(auto, 'meleeauracooldown',{
         Min = 0,
         Max = 1,
         Rounding = 1,
@@ -552,16 +753,16 @@ do
         end
     })
 
-    main:AddDivider()
 end
 
 -- Weapon controls
 do
-    local section = tabs.main:AddLeftTabbox()
+    local section = tabs.guns:AddLeftTabbox()
     local ammo = section:AddTab("Ammo")
     local fire = section:AddTab("Fire rate")
-    local aim = section:AddTab("Accuracy")
-    local rounds = section:AddTab("Bullets")
+    local ballistics = tabs.guns:AddLeftTabbox()
+    local aim = ballistics:AddTab("Accuracy")
+    local rounds = ballistics:AddTab("Bullets")
     local records = setmetatable({}, {__mode = "k"})
     local snapshots = setmetatable({}, {__mode = "k"})
     local connections = {}
@@ -591,7 +792,7 @@ do
     local function flush()
         if not dirty or not writable then return end
         local ok = pcall(function()
-            writefile(path, json:JSONEncode({version = 1, guns = profiles}))
+            writefile(path, json:JSONEncode({version = 1, guns = profiles, melee = meleeEditor.profiles}))
         end)
         dirty = not ok
         if not ok then
@@ -629,6 +830,11 @@ do
             if not isfile(path) then return end
             local data = json:JSONDecode(readfile(path))
             assert(data.version == 1 and type(data.guns) == "table")
+            if type(data.melee) == "table" then
+                for name, values in data.melee do
+                    if type(name) == "string" and type(values) == "table" then meleeEditor.profiles[name] = values end
+                end
+            end
             for name, values in data.guns do
                 if type(name) ~= "string" or type(values) ~= "table" then continue end
                 local profile = {}
@@ -904,10 +1110,19 @@ do
         end)
     end
 
-    local visibility = {}
+    local visibility = {
+        ammomode = function() return weapon.infiniteammo end,
+        firemode = function() return weapon.rapidfire end,
+        forceauto = function() return weapon.rapidfire end,
+        skipdelays = function() return weapon.rapidfire end,
+        customspeed = function() return not weapon.hitscan end,
+        nodrop = function() return not weapon.hitscan end,
+    }
     local function showControls()
         for id, condition in visibility do
-            if options[id] then options[id]:SetVisible(condition()) end
+            local control = toggles[id] or options[id]
+            local visible = condition()
+            if control and control.Visible ~= visible then control:SetVisible(visible) end
         end
     end
     local function changed(key, value, scan)
@@ -915,7 +1130,7 @@ do
         weapon[key] = value
         if not initialized or loading then return end
         onChange(key, value)
-        if not visibility[key] then showControls() end
+        if not visibility[key] or toggles[key] or key == "firemode" then showControls() end
         schedule(scan)
     end
     local function toggle(group, key, label, default, modifier)
@@ -1081,15 +1296,18 @@ do
     local function selectEquipped()
         if stopped then return end
         local char = localplayer.Character
-        local gun
+        local gun, meleeTool
         if char then
             for _, child in char:GetChildren() do
                 if child:IsA("Tool") and child:FindFirstChild("GunClient") then
                     gun = child
                     break
+                elseif child:IsA("Tool") and (child:FindFirstChild("MeleeHitbox") or char:FindFirstChild("MeleeHandlerClient")) then
+                    meleeTool = child
                 end
             end
         end
+        meleeEditor.select(not gun and meleeTool or nil)
         if gun == equipped then return end
         equipSerial += 1
         local serial = equipSerial
@@ -1110,7 +1328,7 @@ do
         if connections.removed then connections.removed:Disconnect() end
         if char then
             local function changedItem(item)
-                if item:IsA("Tool") or item.Name == "GunClient" then task.defer(selectEquipped) end
+                if item:IsA("Tool") or item.Name == "GunClient" or item.Name == "MeleeHitbox" then task.defer(selectEquipped) end
             end
             connections.added = char.DescendantAdded:Connect(changedItem)
             connections.removed = char.DescendantRemoving:Connect(changedItem)
@@ -1122,6 +1340,7 @@ do
         if stopped then return end
         defaults = table.clone(weapon)
         readProfiles()
+        meleeEditor.save = saveSoon
         separateHubDefaults()
         initialized = true
         showControls()
@@ -1423,7 +1642,7 @@ do
 end
 
 do
-    local movement = tabs.main:AddLeftGroupbox("Movement")
+    local movement = tabs.world:AddLeftGroupbox("Movement")
     local jumppower = 20
     local walkspeed = 18
 
@@ -1571,25 +1790,29 @@ do
         local group = tabs:AddTab(placement or (id:sub(1, 1):upper() .. id:sub(2)))
         local cfg = {source = source, entries = {}, id = id, placement = placement}
         table.insert(groups, cfg)
-        local toggle, slider, color, choice = controls(group, cfg, id)
+        local toggle, slider, color, choice, when = controls(group, cfg, id)
         toggle("esp", "Enable " .. id .. " ESP", false)
         slider("range", "Range (studs, 0 = unlimited)", placement and 0 or (living and 1500 or 600), 0, 10000)
         slider("limit", "Max targets (nearest first)", living and 50 or 30, 1, 150)
         if not placement then toggle("hideDead", "Hide dead or destroyed targets", living) end
         group:AddDivider()
         toggle("chams", "Highlight models (chams)", true)
+        when("chams")
         color("color", "Fill color", tint)
         slider("esptrans", "Fill transparency", 0.65, 0, 1, 2)
         color("edge", "Outline color", tint)
         slider("edgeTrans", "Outline transparency", 0.05, 0, 1, 2)
         toggle("through", "Show highlights through walls", true)
         group:AddDivider()
+        when()
         toggle("box", "Show bounding boxes", living or placement ~= nil)
+        when("box")
         choice("boxStyle", "Box style", {"full", "corners"}, "corners")
         color("boxColor", "Box color", tint)
         slider("width", "Box thickness (px)", 2, 1, 5)
         slider("boxTrans", "Box transparency", 0, 0, 1, 2)
         group:AddDivider()
+        when()
         toggle("names", "Show names", true)
         if id == "player" then
             choice("nameMode", "Name format", {"username", "display name", "both"}, "username")
@@ -1605,9 +1828,12 @@ do
         group:AddDivider()
         toggle("hpText", "Show health values", living)
         toggle("hpBar", "Show health bar", living)
+        when("hpText")
         choice("format", "Health display", {"current / max", "percent", "current"}, "current / max")
+        when("hpBar")
         choice("barSide", "Health bar side", {"left", "right"}, "left")
         slider("barWidth", "Bar width (px)", 4, 2, 10)
+        when()
         color("low", "Low health color", Color3.fromRGB(255, 80, 67))
         color("high", "Full health color", Color3.fromRGB(80, 242, 143))
     end
@@ -1920,7 +2146,7 @@ do
 end
 
 do
-    worldvisuals:AddToggle('lighthingoverride',{
+    lightingGroup:AddToggle('lighthingoverride',{
         Default = false,
         Text = "Override world lighting",
         Callback = function(v)
@@ -1963,7 +2189,8 @@ do
         end
     })
 
-    worldvisuals:AddDivider()
+    local worldvisuals = lightingGroup:AddDependencyBox()
+    worldvisuals:SetupDependencies({{toggles.lighthingoverride, true}})
 
     worldvisuals:AddLabel('Ambient'):AddColorPicker('Ambient',{
         Title = "Ambient",
@@ -2126,6 +2353,7 @@ library:OnUnload(function()
     stopAim()
     stopESP()
     overlay:Destroy()
+    meleeEditor.stop()
     stopWeapons()
 
     if walkspeedcon then
