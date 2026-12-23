@@ -484,6 +484,18 @@ do
     end
 end
 
+-- These profile-only controls have no dependencies or keybinds. Updating their
+-- display directly avoids relaying each value to every dependency box in the hub.
+local function displayProfileValue(control, value)
+    if control.Value == value then return end
+    if control.Type == "Toggle" or control.Type == "Slider" then
+        control.Value = value
+        control:Display()
+    else
+        control:SetValue(value)
+    end
+end
+
 -- Melee profiles hold only edited fields. The tool's own configuration
 -- supplies the remaining values, including defaults for newly added weapons.
 local meleeEditor = {profiles = {}}
@@ -507,20 +519,23 @@ do
         syncing = true
         for key, control in fields do
             local supported = config ~= nil and type(baseline[key]) == type(control.Default)
-            control:SetVisible(enabled and supported)
-            if supported then
+            local visible = enabled and supported
+            if control.Visible ~= visible then control:SetVisible(visible) end
+            if visible then
                 local value = profile[key]
                 if type(value) ~= type(baseline[key]) then value = nil end
                 if type(value) == "number" then value = parseSliderValue(control, tostring(value)) end
                 if value == nil then value = baseline[key] end
                 if enabled and profile[key] ~= nil then config[key] = value end
-                if control.Value ~= value then control:SetValue(value) end
+                displayProfileValue(control, value)
             end
         end
         syncing = false
         if config then
-            status:SetText(tool.Name .. (enabled and " • Custom settings" or " • Original settings"))
-        elseif not tool then
+            status:SetText(tool.Name .. " • Custom settings")
+        elseif tool and not enabled then
+            status:SetText(tool.Name .. " • Original settings")
+        elseif not tool or not enabled then
             status:SetText("Equip a melee weapon.")
         end
     end
@@ -528,9 +543,8 @@ do
     panel:AddToggle("customMelee", {
         Text = "Customize melee weapons", Default = false,
         Callback = function(value)
-            if not value then restore() end
             enabled = value
-            refresh()
+            meleeEditor.select(tool, true)
         end,
     })
 
@@ -596,13 +610,23 @@ do
     field(blast, "explodeTime", "Fuse time (s)", 30, 2)
     savemanager:SetIgnoreIndexes(ignore)
 
+    -- The handler keeps one state table for the character. Reuse it across
+    -- swings and weapon swaps, but never reuse the previous tool's config.
+    local cachedState, cachedCharacter
+    local function fromState(state, item)
+        if not state or rawget(state, "currentMelee") ~= item then return end
+        local entry = rawget(state, item)
+        local values = type(entry) == "table" and rawget(entry, "configuration")
+        if type(values) == "table" and type(values.meleeCooldown) == "number" then return values end
+    end
+
     local function findConfig(item)
         if not filtergc then return end
         for _, state in filtergc("table", {Keys = {"currentMelee"}}) do
-            local entry = rawget(state, item)
-            if rawget(state, "currentMelee") == item and type(entry) == "table" then
-                local values = rawget(entry, "configuration")
-                if type(values) == "table" and type(values.meleeCooldown) == "number" then return values end
+            local values = fromState(state, item)
+            if values then
+                cachedState = state
+                return values
             end
         end
     end
@@ -611,25 +635,43 @@ do
         if stopped or (item == tool and not force) then return end
         serial += 1
         local request = serial
-        cancelEdit()
-        restore()
+        if force or cachedCharacter ~= localplayer.Character then
+            cachedState, cachedCharacter = nil, localplayer.Character
+        end
+        if config then
+            cancelEdit()
+            restore()
+        end
         tool, config, baseline, profile = item, nil, nil, nil
-        refresh()
-        if not item then return end
-        status:SetText("Reading " .. item.Name .. "…")
-        local function attach(attempt)
+        if not enabled and not force then
+            status:SetText(item and (item.Name .. " • Original settings") or "Equip a melee weapon.")
+            return
+        end
+        if not enabled or not item then
+            refresh()
+            return
+        end
+
+        local function attach(allowLookup)
             if stopped or serial ~= request or item.Parent ~= localplayer.Character then return end
-            local ok, values = pcall(findConfig, item)
+            local values = fromState(cachedState, item)
+            if not values and allowLookup then
+                local ok, result = pcall(findConfig, item)
+                if ok then values = result end
+            end
             if stopped or serial ~= request or item.Parent ~= localplayer.Character then return end
-            if not ok or not values then
-                if attempt < 3 then
-                    task.delay(0.35, function() attach(attempt + 1) end)
-                else
+            if not values then
+                if allowLookup then
                     status:SetText("No melee settings found. Try Refresh.")
+                else
+                    refresh()
+                    status:SetText("Reading " .. item.Name .. "…")
+                    task.delay(0.25, function() attach(true) end)
                 end
                 return
             end
             if table.isfrozen(values) then
+                refresh()
                 status:SetText("This weapon's settings are read-only.")
                 return
             end
@@ -637,7 +679,7 @@ do
             profile = meleeEditor.profiles[item.Name] or {}
             refresh()
         end
-        attach(1)
+        attach(force == true)
     end
 
     panel:AddButton("Refresh weapon", function() meleeEditor.select(tool, true) end)
@@ -1073,13 +1115,14 @@ do
     local ballistics = tabs.guns:AddLeftTabbox()
     local aim = ballistics:AddTab("Accuracy")
     local rounds = ballistics:AddTab("Bullets")
-    local records = setmetatable({}, {__mode = "k"})
+    local toolCache = setmetatable({}, {__mode = "k"})
+    local cache, records = nil, {}
     local snapshots = setmetatable({}, {__mode = "k"})
     local connections = {}
     local activeKeys = {}
     local stopped, queued, rescan, initialized = false, false, false, false
     local equipSerial = 0
-    local equipped, profileKey, onChange
+    local equipped, equippedClient, profileKey, onChange
     local loading = false
     local defaults, profiles = {}, {}
     local status = profileGroup:AddLabel("Shared weapon defaults", true)
@@ -1216,27 +1259,32 @@ do
         end
     end
 
+    -- Remember which groups have already been looked up for this tool.
+    -- Accuracy changes don't need live magazine or minigun state.
     local function discover()
-        if filtergc then
-            local function match(keys, kind)
-                for _, target in filtergc("table", {Keys = keys}) do register(target, kind) end
-            end
+        if not filtergc then return end
+        local found = cache.found
+        local function match(keys, kind)
+            for _, target in filtergc("table", {Keys = keys}) do register(target, kind) end
+        end
+        if not found.gun and (weapon.infiniteammo or weapon.instantreload or weapon.rapidfire
+            or weapon.instantrev or weapon.hitscan or weapon.customspeed or weapon.nodrop
+            or weapon.customrange or weapon.nobounce) then
             match({"AmmoCost", "AmmoPerMag"}, "gun")
             match({"FireRate", "MaximumFireRate"}, "gun")
-            match({"Recoil"}, "accuracy")
-            if weapon["infinite penetration"] then
-                match({"PenetrationAmount", "PenetrationDepth", "DamageThroughWall", "IgnoreHumanoids"}, "penetration")
-            end
-            if weapon.runwithgun then match({"HoldDownEnabled"}, "sprint") end
+            found.gun = true
         end
-        if getgc and debug and debug.getinfo and debug.getupvalue then
-            for _, fn in getgc(true) do
-                if type(fn) ~= "function" then continue end
-                local info = debug.getinfo(fn)
-                if info and info.name == "Fire" and string.find(info.short_src or "", "GunClient", 1, true) then
-                    pcall(registerFire, fn)
-                end
-            end
+        if not found.accuracy and (weapon["no recoil"] or weapon["no spread"] or weapon.scopesway) then
+            match({"Recoil"}, "accuracy")
+            found.accuracy = true
+        end
+        if not found.penetration and weapon["infinite penetration"] then
+            match({"PenetrationAmount", "PenetrationDepth", "DamageThroughWall", "IgnoreHumanoids"}, "penetration")
+            found.penetration = true
+        end
+        if not found.sprint and weapon.runwithgun then
+            match({"HoldDownEnabled"}, "sprint")
+            found.sprint = true
         end
     end
 
@@ -1262,6 +1310,7 @@ do
     -- affect the same field. Releasing the last override restores that field.
     local function update(target, record, reset)
         local saved = record.saved
+        if reset and not next(saved) then return end
         local changed = false
         local locked = table.isfrozen(target)
         local function write(key, value)
@@ -1402,7 +1451,52 @@ do
         for target, record in records do
             if record.live then update(target, record, reset) end
         end
-        if reset then table.clear(records) end
+    end
+
+    local function hasOverrides()
+        if not equipped then return false end
+        for _, key in activeKeys do
+            if weapon[key] then return true end
+        end
+        return false
+    end
+
+    local function needsRuntime()
+        return hasOverrides() and (weapon.infiniteammo or weapon.instantrev or not filtergc or not next(records))
+    end
+
+    local function resolveRuntime()
+        if not (getgc and debug and debug.getinfo and debug.getupvalue) then return end
+        if cache.found.runtime or cache.pending == equipSerial or not needsRuntime() then return end
+        local serial = equipSerial
+        cache.pending = serial
+        task.defer(function()
+            if stopped or serial ~= equipSerial then return end
+            if not needsRuntime() then
+                cache.pending = nil
+                return
+            end
+            -- Only functions are needed here. Split the first lookup across frames.
+            local started = os.clock()
+            for _, fn in getgc(false) do
+                if os.clock() - started >= 0.0015 then
+                    task.wait()
+                    if stopped or serial ~= equipSerial then return end
+                    if not needsRuntime() then
+                        cache.pending = nil
+                        return
+                    end
+                    started = os.clock()
+                end
+                if type(fn) ~= "function" then continue end
+                local info = debug.getinfo(fn)
+                if info and info.name == "Fire" and string.find(info.short_src or "", "GunClient", 1, true) then
+                    pcall(registerFire, fn)
+                end
+            end
+            cache.found.runtime, cache.pending = true, nil
+            applyAll(false)
+        end)
     end
 
     local function schedule(scan)
@@ -1413,14 +1507,15 @@ do
         task.defer(function()
             queued = false
             if stopped then return end
-            local enabled = false
-            for _, key in activeKeys do
-                if weapon[key] then enabled = true break end
-            end
-            enabled = enabled and equipped ~= nil
-            if enabled and rescan then discover() end
+            local scanNeeded = rescan
             rescan = false
-            applyAll(not enabled)
+            if not hasOverrides() then
+                applyAll(true)
+                return
+            end
+            if scanNeeded then discover() end
+            applyAll(false)
+            if scanNeeded then resolveRuntime() end
         end)
     end
 
@@ -1537,7 +1632,14 @@ do
     ammo:AddButton("Disable weapon changes", function()
         for _, id in activeKeys do setControl(id, false) end
     end)
-    ammo:AddButton("Refresh weapon settings", function() schedule(true) end)
+    ammo:AddButton("Refresh weapon settings", function()
+        if not equipped then return end
+        equipSerial += 1
+        applyAll(true)
+        table.clear(records)
+        table.clear(cache.found)
+        schedule(true)
+    end)
 
     local function loadSelection()
         cancelEdit()
@@ -1546,12 +1648,14 @@ do
         for id, fallback in defaults do
             local value = values[id]
             if value == nil then value = fallback end
-            if weapon[id] ~= value then setControl(id, value) end
+            if weapon[id] ~= value then
+                weapon[id] = value
+                displayProfileValue(toggles[id] or options[id], value)
+            end
         end
         loading = false
         showControls()
         updateStatus()
-        schedule(true)
     end
 
     onChange = function(id, value)
@@ -1603,6 +1707,7 @@ do
             profiles[profileKey] = nil
             saveSoon()
             loadSelection()
+            schedule(true)
         end,
     })
     profileGroup:AddLabel("Right-click a slider to type. Enter applies, Esc cancels.", true)
@@ -1610,42 +1715,68 @@ do
     local function selectEquipped()
         if stopped then return end
         local char = localplayer.Character
-        local gun, meleeTool
+        local gun, client, meleeTool
         if char then
             for _, child in char:GetChildren() do
-                if child:IsA("Tool") and child:FindFirstChild("GunClient") then
+                if not child:IsA("Tool") then continue end
+                client = child:FindFirstChild("GunClient")
+                if client then
                     gun = child
                     break
-                elseif child:IsA("Tool") and (child:FindFirstChild("MeleeHitbox") or char:FindFirstChild("MeleeHandlerClient")) then
+                elseif child:FindFirstChild("MeleeHitbox") or char:FindFirstChild("MeleeHandlerClient") then
                     meleeTool = child
                 end
             end
         end
         meleeEditor.select(not gun and meleeTool or nil)
-        if gun == equipped then return end
+        if gun == equipped and client == equippedClient then return end
         equipSerial += 1
-        local serial = equipSerial
         applyAll(true)
-        equipped = gun
+        equipped, equippedClient = gun, client
         profileKey = gun and gun.Name
-        loadSelection()
-        if gun then
-            -- Some clients create the live weapon settings after the equip event.
-            task.delay(0.5, function()
-                if not stopped and serial == equipSerial then schedule(true) end
-            end)
+        -- Weak client keys also invalidate the lookup when GunClient is replaced.
+        local previous = client and toolCache[client]
+        local cold = gun and (not previous or not next(previous.records))
+        if cold or not gun then
+            cache = {records = setmetatable({}, {__mode = "k"}), found = {}}
+            if client then toolCache[client] = cache end
+        else
+            cache = previous
         end
+        records = cache.records
+        loadSelection()
+        if not hasOverrides() then return end
+        if cold then
+            -- Wait for the tool's local settings to initialize once. Short-lived
+            -- equips should never start a lookup for a weapon that's already gone.
+            local serial = equipSerial
+            task.delay(0.2, function()
+                if not stopped and serial == equipSerial and not next(records) then schedule(true) end
+            end)
+        else
+            schedule(true)
+        end
+    end
+
+    local selectionQueued = false
+    local function queueSelection(item)
+        if stopped or selectionQueued then return end
+        if not item:IsA("Tool") and item.Name ~= "GunClient" and item.Name ~= "MeleeHitbox" then return end
+        selectionQueued = true
+        task.defer(function()
+            selectionQueued = false
+            selectEquipped()
+        end)
     end
 
     local function watchCharacter(char)
         if connections.added then connections.added:Disconnect() end
         if connections.removed then connections.removed:Disconnect() end
+        table.clear(toolCache)
+        equippedClient = nil
         if char then
-            local function changedItem(item)
-                if item:IsA("Tool") or item.Name == "GunClient" or item.Name == "MeleeHitbox" then task.defer(selectEquipped) end
-            end
-            connections.added = char.DescendantAdded:Connect(changedItem)
-            connections.removed = char.DescendantRemoving:Connect(changedItem)
+            connections.added = char.DescendantAdded:Connect(queueSelection)
+            connections.removed = char.DescendantRemoving:Connect(queueSelection)
         end
         selectEquipped()
     end
@@ -1670,6 +1801,7 @@ do
         flush()
         for _, connection in connections do connection:Disconnect() end
         applyAll(true)
+        table.clear(toolCache)
     end
 end
 
