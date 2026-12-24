@@ -15,7 +15,7 @@ local window = library:CreateWindow({
 	Resizable = true,
 	ShowCustomCursor = true,
 	UnlockMouseWhileOpen = true,
-	TabPadding = 8,
+	TabPadding = 4,
 	MenuFadeTime = 0.5,
 	NotifySide = "Right",
 	ShowToggleFrameInKeybinds = true,
@@ -25,6 +25,7 @@ local tabs = {
     main = window:AddTab("Aim"),
     guns = window:AddTab("Guns"),
     melee = window:AddTab("Melee"),
+    autofarm = window:AddTab("Autofarm"),
     visuals = window:AddTab("Visuals"),
     world = window:AddTab("World"),
     vehicle = window:AddTab("Vehicle"),
@@ -174,6 +175,105 @@ local function controls(group, state, prefix)
         group:SetupDependencies({{toggles[id], true}})
     end
     return toggle, slider, color, choice, when
+end
+
+-- Autofarm preferences are UI-only. No gameplay loop is started by this tab.
+do
+    local panel = tabs.autofarm:AddLeftGroupbox("Controls")
+    local settings = tabs.autofarm:AddRightGroupbox("Preferences")
+    local toggle = panel:AddToggle("autofarmEnabled", {
+        Text = "Autofarm", Default = false,
+    })
+    toggle:AddKeyPicker("autofarmKey", {
+        Text = "Autofarm", Default = "K", Mode = "Toggle", SyncToggleState = true,
+    })
+    panel:AddLabel("Preview only. The toggle changes the menu state and performs no attacks.", true)
+    panel:AddDivider()
+
+    local preferred, refreshing
+    local guns = panel:AddDropdown("autofarmGun", {
+        Text = "Gun", Values = {}, AllowNull = true, Searchable = true,
+        Callback = function(name)
+            if not refreshing then preferred = name end
+        end,
+    })
+    local inventory = panel:AddLabel("No guns found.", true)
+    local function refresh()
+        if library.Unloaded then return end
+        local names, seen = {}, {}
+        local function collect(container)
+            if not container then return end
+            for _, item in container:GetChildren() do
+                if item:IsA("Tool") and item:FindFirstChild("GunClient") and not seen[item.Name] then
+                    seen[item.Name] = true
+                    table.insert(names, item.Name)
+                end
+            end
+        end
+        collect(localplayer:FindFirstChildOfClass("Backpack"))
+        collect(localplayer.Character)
+        table.sort(names)
+        local changed = #names ~= #guns.Values
+        for i, name in names do
+            if guns.Values[i] ~= name then changed = true break end
+        end
+        if not changed then return end
+        refreshing = true
+        guns:SetValues(names)
+        local selection = seen[preferred] and preferred or nil
+        if guns.Value ~= selection then guns:SetValue(selection) end
+        guns:Display()
+        refreshing = false
+        inventory:SetText(#names == 0 and "No guns found." or
+            (#names == 1 and "1 gun available" or #names .. " guns available"))
+    end
+
+    -- Moving a tool between the Backpack and Character fires several signals.
+    -- Refresh once after the move, without polling or reading weapon settings.
+    local queued, added, removing
+    local function queueRefresh(item)
+        if queued or library.Unloaded then return end
+        if item and item.Name ~= "GunClient" and not item:IsA("Tool") and not item:IsA("Backpack") then return end
+        queued = true
+        task.defer(function()
+            queued = false
+            refresh()
+        end)
+    end
+    local function watchCharacter()
+        if added then added:Disconnect() end
+        if removing then removing:Disconnect() end
+        local char = localplayer.Character
+        if char then
+            added = char.DescendantAdded:Connect(queueRefresh)
+            removing = char.DescendantRemoving:Connect(queueRefresh)
+        end
+        queueRefresh()
+    end
+    library:GiveSignal(localplayer.DescendantAdded:Connect(queueRefresh))
+    library:GiveSignal(localplayer.DescendantRemoving:Connect(queueRefresh))
+    library:GiveSignal(localplayer:GetPropertyChangedSignal("Character"):Connect(watchCharacter))
+    library:OnUnload(function()
+        if added then added:Disconnect() end
+        if removing then removing:Disconnect() end
+    end)
+    watchCharacter()
+    refresh()
+
+    settings:AddDropdown("autofarmPriority", {
+        Text = "Priority", Values = {"Nearest", "Lowest health", "Highest health"}, Default = "Nearest",
+    })
+    addSlider(settings, "autofarmInterval", {
+        Text = "Cycle interval", Min = 0.05, Max = 5, Default = 0.1, Rounding = 2, Suffix = " s", Compact = true,
+    })
+    addSlider(settings, "autofarmRange", {
+        Text = "Range (0 = unlimited)", Min = 0, Max = 10000, Default = 0, Rounding = 0, Suffix = " studs", Compact = true,
+    })
+    settings:AddButton("Reset preferences", function()
+        options.autofarmPriority:SetValue("Nearest")
+        options.autofarmInterval:SetValue(0.1)
+        options.autofarmRange:SetValue(0)
+    end)
 end
 
 local function waifus()
