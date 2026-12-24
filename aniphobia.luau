@@ -1537,7 +1537,6 @@ do
     local extras = tabs.guns:AddRightTabbox()
     local actions = extras:AddTab("Tools")
     local sight = extras:AddTab("Crosshair")
-    local preview = extras:AddTab("Preview")
     local sectionOf = {}
     local toolCache = setmetatable({}, {__mode = "k"})
     local cache, records = nil, {}
@@ -2061,34 +2060,6 @@ do
     end
     local function sightEnabled() return weapon.sightStyle ~= "Off" end
     local function sightArms() return sightEnabled() and weapon.sightStyle ~= "Dot" end
-    -- A local worksheet with sample values. No firing loop, inventory changes
-    -- or weapon refreshes are needed to estimate a timeline.
-    local previewSummary, lastSummary
-    local function refreshPreview()
-        if not previewSummary then return end
-        local capacity = weapon.previewCapacity
-        local groups = math.ceil(capacity / weapon.previewBurst)
-        local pauses = 0
-        if weapon.previewHeat > 0 then
-            local shots = math.max(1, math.ceil(weapon.previewHeatLimit / weapon.previewHeat))
-            pauses = math.floor((capacity - 1) / shots)
-        end
-        local first = weapon.previewEquip + weapon.previewCharge
-        local last = first + (groups - 1) * (weapon.previewPause + weapon.previewCharge)
-            + (capacity - groups) * weapon.previewInterval + pauses * weapon.previewCooldown
-        local ready = last + weapon.previewReload
-        local text = if ready < math.huge then string.format(
-            "%g burst%s  •  %g cooling stop%s\nFirst shot  %.2f s\nLast shot  %.2f s\nReload complete  %.2f s",
-            groups, groups == 1 and "" or "s", pauses, pauses == 1 and "" or "s", first, last, ready)
-            else "Values too large to preview."
-        if text ~= lastSummary then
-            lastSummary = text
-            previewSummary:SetText(text)
-        end
-    end
-    local function needsWeaponRefresh(id)
-        return sectionOf[id] ~= sight and sectionOf[id] ~= preview
-    end
     local visibility = {
         sightColor = sightEnabled,
         aimCrossMode = function() return weapon.customAimCross end,
@@ -2106,17 +2077,12 @@ do
             if control and control.Visible ~= visible then control:SetVisible(visible) end
         end
         drawSight()
-        refreshPreview()
     end
     local function changed(key, value, scan)
         if weapon[key] == value then return end
         weapon[key] = value
         if not initialized or loading then return end
         onChange(key, value)
-        if sectionOf[key] == preview then
-            refreshPreview()
-            return
-        end
         if sectionOf[key] == sight then
             if key == "sightStyle" then showControls() else drawSight() end
             return
@@ -2260,37 +2226,6 @@ do
     slider(sight, "sightOpacity", "Opacity", 100, 0, 100, sightEnabled)
     sight:AddLabel("Shown while a gun is equipped. Each gun can use its own style.", true)
 
-    preview:AddLabel("Timing estimate only. These sample values save per gun and do not affect gameplay.", true)
-    local previewPage = "Magazine and burst"
-    preview:AddDropdown("cyclePreviewPage", {
-        Text = "Preview settings", Default = previewPage,
-        Values = {previewPage, "Action times", "Heat"},
-        Callback = function(value)
-            cancelEdit()
-            previewPage = value
-            showControls()
-        end,
-    })
-    savemanager:SetIgnoreIndexes({"cyclePreviewPage"})
-    local function previewField(page, id, label, default, min, max, suffix, hint)
-        slider(preview, id, label, default, min, max, function() return previewPage == page end,
-            suffix, suffix == " s" and 3 or 0, hint)
-    end
-    previewField("Magazine and burst", "previewCapacity", "Magazine size", 30, 1, 200, " rounds")
-    previewField("Magazine and burst", "previewBurst", "Shots per burst", 3, 1, 20, "", "Use 1 for single shots.")
-    previewField("Magazine and burst", "previewInterval", "Within burst", 0.08, 0, 1, " s", "Gap between shots in one burst.")
-    previewField("Magazine and burst", "previewPause", "Between bursts", 0.3, 0, 5, " s", "Pause before charging the next burst.")
-    previewField("Action times", "previewEquip", "Equip time", 0.5, 0, 5, " s")
-    previewField("Action times", "previewCharge", "Charge per burst", 0, 0, 5, " s")
-    previewField("Action times", "previewReload", "Empty reload", 2, 0, 10, " s")
-    previewField("Heat", "previewHeat", "Heat per shot", 0, 0, 100, "", "Zero disables cooling pauses.")
-    previewField("Heat", "previewHeatLimit", "Overheat threshold", 100, 1, 500, "")
-    previewField("Heat", "previewCooldown", "Cooling pause", 2, 0, 15, " s",
-        "Each pause resets heat. The estimate counts pauses before the last round only.")
-    preview:AddDivider()
-    previewSummary = preview:AddLabel("", true)
-    refreshPreview()
-
     local function setControl(id, value)
         local control = toggles[id] or options[id]
         control:SetValue(value)
@@ -2357,13 +2292,13 @@ do
     local sections = {
         Ammo = ammo, Timing = fire, Sights = optics, Accuracy = aim,
         Ballistics = rounds, Style = style, Crosshair = sight,
-        ["Reload animations"] = reloadClips, ["Other animations"] = otherClips, Preview = preview,
+        ["Reload animations"] = reloadClips, ["Other animations"] = otherClips,
     }
     actions:AddDivider()
     local scope = actions:AddDropdown("gunEditSection", {
         Text = "Settings to copy or reset", Default = "Accuracy",
         Values = {"Ammo", "Timing", "Sights", "Accuracy", "Ballistics", "Style", "Crosshair",
-            "Reload animations", "Other animations", "Preview", "All sections"},
+            "Reload animations", "Other animations", "All sections"},
     })
     savemanager:SetIgnoreIndexes({"gunEditSection"})
     local copied
@@ -2382,7 +2317,7 @@ do
         for id, value in values do
             if target[id] ~= value then
                 modified = true
-                if needsWeaponRefresh(id) then needsRefresh = true end
+                if sectionOf[id] ~= sight then needsRefresh = true end
                 target[id] = value
             end
         end
@@ -2428,7 +2363,7 @@ do
                     setControl(id, value)
                     loading = false
                     showControls()
-                    if needsWeaponRefresh(id) then schedule(true) end
+                    if sectionOf[id] ~= sight then schedule(true) end
                 end
             end
         end
