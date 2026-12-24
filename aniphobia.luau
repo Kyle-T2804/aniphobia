@@ -1531,9 +1531,13 @@ do
     local aim = ballistics:AddTab("Accuracy")
     local rounds = ballistics:AddTab("Ballistics")
     local style = ballistics:AddTab("Style")
+    local playback = tabs.guns:AddLeftTabbox()
+    local reloadClips = playback:AddTab("Reload")
+    local otherClips = playback:AddTab("Animations")
     local extras = tabs.guns:AddRightTabbox()
     local actions = extras:AddTab("Tools")
     local sight = extras:AddTab("Crosshair")
+    local preview = extras:AddTab("Preview")
     local sectionOf = {}
     local toolCache = setmetatable({}, {__mode = "k"})
     local cache, records = nil, {}
@@ -1708,6 +1712,29 @@ do
         {style, "adjustAimCross", "Resize aimed crosshair", {
             {"aimCrossSize", "Aimed size", {"ADSCrossScale"}},
         }},
+        {reloadClips, "adjustReloadPlayback", "Set reload playback speed", {
+            {"emptyReloadPlayback", "Empty magazine", {"ReloadAnimationSpeed"}, 1},
+            {"partialReloadPlayback", "Partial magazine", {"TacticalReloadAnimationSpeed"}, 1},
+        }},
+        {reloadClips, "adjustShellPlayback", "Set shell loading speed", {
+            {"openPlayback", "Opening animation", {"PreShotgunReloadAnimationSpeed"}, 1},
+            {"insertPlayback", "Shell insertion", {"ShotgunClipinAnimationSpeed"}, 1},
+        }},
+        {otherClips, "adjustEquipPlayback", "Equip animations", {
+            {"equipPlayback", "Loaded weapon", {"EquippedAnimationSpeed"}, 1},
+            {"emptyEquipPlayback", "Empty weapon", {"EmptyEquippedAnimationSpeed"}, 1},
+        }},
+        {otherClips, "adjustChargePlayback", "Charge animations", {
+            {"chargePlayback", "Hip fire", {"ChargingAnimationSpeed"}, 1},
+            {"aimChargePlayback", "While aiming", {"AimChargingAnimationSpeed"}, 1},
+        }},
+        {otherClips, "adjustHeatPlayback", "Overheat animation", {
+            {"heatPlayback", "Playback speed", {"OverheatAnimationSpeed"}, 1},
+        }},
+        {otherClips, "adjustSwitchPlayback", "Mode switch animations", {
+            {"switchPlayback", "Fire mode", {"SwitchAnimationSpeed"}, 1},
+            {"altPlayback", "Alternate mode", {"AltAnimationSpeed"}, 1},
+        }},
     }
     local function hasViewChanges()
         if weapon.customAimFov or weapon.customAimCross then return true end
@@ -1782,8 +1809,7 @@ do
         "HipFireSpread", "AimSpread", "ADSSpread", "CrossExpansion",
     }
     local reloadSpeeds = {
-        "ReloadAnimationSpeed", "TacticalReloadAnimationSpeed", "ShotgunClipinSpeed",
-        "ShellClipinSpeed", "PreShotgunReloadSpeed", "ShotgunPumpinSpeed",
+        "ShotgunClipinSpeed", "ShellClipinSpeed", "PreShotgunReloadSpeed", "ShotgunPumpinSpeed",
     }
     local function rateForDuration(rate, factor)
         if factor == 0 then return math.huge end
@@ -1881,6 +1907,12 @@ do
                 if weapon.instantreload then
                     scale("ReloadTime", reload)
                     scale("TacticalReloadTime", reload)
+                    -- Existing profiles link playback to duration. Manual playback
+                    -- takes precedence, even at 1× where the original is restored.
+                    if not weapon.adjustReloadPlayback then
+                        scale("ReloadAnimationSpeed", reload, true)
+                        scale("TacticalReloadAnimationSpeed", reload, true)
+                    end
                     for _, key in reloadSpeeds do scale(key, reload, true) end
                 end
                 if weapon.instantrev and target.MinigunEnabled then
@@ -2029,6 +2061,34 @@ do
     end
     local function sightEnabled() return weapon.sightStyle ~= "Off" end
     local function sightArms() return sightEnabled() and weapon.sightStyle ~= "Dot" end
+    -- A local worksheet with sample values. No firing loop, inventory changes
+    -- or weapon refreshes are needed to estimate a timeline.
+    local previewSummary, lastSummary
+    local function refreshPreview()
+        if not previewSummary then return end
+        local capacity = weapon.previewCapacity
+        local groups = math.ceil(capacity / weapon.previewBurst)
+        local pauses = 0
+        if weapon.previewHeat > 0 then
+            local shots = math.max(1, math.ceil(weapon.previewHeatLimit / weapon.previewHeat))
+            pauses = math.floor((capacity - 1) / shots)
+        end
+        local first = weapon.previewEquip + weapon.previewCharge
+        local last = first + (groups - 1) * (weapon.previewPause + weapon.previewCharge)
+            + (capacity - groups) * weapon.previewInterval + pauses * weapon.previewCooldown
+        local ready = last + weapon.previewReload
+        local text = if ready < math.huge then string.format(
+            "%g burst%s  •  %g cooling stop%s\nFirst shot  %.2f s\nLast shot  %.2f s\nReload complete  %.2f s",
+            groups, groups == 1 and "" or "s", pauses, pauses == 1 and "" or "s", first, last, ready)
+            else "Values too large to preview."
+        if text ~= lastSummary then
+            lastSummary = text
+            previewSummary:SetText(text)
+        end
+    end
+    local function needsWeaponRefresh(id)
+        return sectionOf[id] ~= sight and sectionOf[id] ~= preview
+    end
     local visibility = {
         sightColor = sightEnabled,
         aimCrossMode = function() return weapon.customAimCross end,
@@ -2046,12 +2106,17 @@ do
             if control and control.Visible ~= visible then control:SetVisible(visible) end
         end
         drawSight()
+        refreshPreview()
     end
     local function changed(key, value, scan)
         if weapon[key] == value then return end
         weapon[key] = value
         if not initialized or loading then return end
         onChange(key, value)
+        if sectionOf[key] == preview then
+            refreshPreview()
+            return
+        end
         if sectionOf[key] == sight then
             if key == "sightStyle" then showControls() else drawSight() end
             return
@@ -2112,7 +2177,8 @@ do
         both = "Magazine and reserve", magazine = "Magazine only", reserve = "Reserve only",
     })
     ammo:AddDivider()
-    toggle(ammo, "instantreload", "Adjust reload time")
+    toggle(ammo, "instantreload", "Adjust reload duration", false, false,
+        "For independent animation speed, open the Reload tab.")
     scaleSlider(ammo, "reloadpercent", "Reload time", 0, 200, function() return weapon.instantreload end,
         durationHint, durationText)
     ammo:AddDivider()
@@ -2166,6 +2232,8 @@ do
     toggle(rounds, "infinite penetration", "Infinite penetration")
 
     optics:AddLabel("Release aim and aim again to see changes. Available effects depend on the gun.", true)
+    reloadClips:AddLabel("Set reload duration under Ammo. Enable manual playback here to adjust the animation separately.", true)
+    otherClips:AddLabel("Adjust animation playback. The time each action takes stays the same.", true)
     toggle(optics, "customAimFov", "Set field of view while aiming")
     slider(optics, "aimFov", "Aimed view", 50, 1, 120, function() return weapon.customAimFov end,
         "°", 1, "Smaller angles zoom in further.")
@@ -2174,6 +2242,7 @@ do
         toggle(page, key, title)
         for _, row in rows do
             local hint = if key == "adjustZoom" then durationHint
+                elseif page == reloadClips or page == otherClips then "2× plays twice as fast. Only affects guns with this animation."
                 elseif row[5] then "How far the scope graphic moves with the mouse."
                 else "Relative to the gun's original setting."
             scaleSlider(page, row[1], row[2], row[4] or 0, 200, function() return weapon[key] end, hint)
@@ -2190,6 +2259,37 @@ do
     slider(sight, "sightWidth", "Thickness", 2, 1, 10, sightEnabled, " px")
     slider(sight, "sightOpacity", "Opacity", 100, 0, 100, sightEnabled)
     sight:AddLabel("Shown while a gun is equipped. Each gun can use its own style.", true)
+
+    preview:AddLabel("Timing estimate only. These sample values save per gun and do not affect gameplay.", true)
+    local previewPage = "Magazine and burst"
+    preview:AddDropdown("cyclePreviewPage", {
+        Text = "Preview settings", Default = previewPage,
+        Values = {previewPage, "Action times", "Heat"},
+        Callback = function(value)
+            cancelEdit()
+            previewPage = value
+            showControls()
+        end,
+    })
+    savemanager:SetIgnoreIndexes({"cyclePreviewPage"})
+    local function previewField(page, id, label, default, min, max, suffix, hint)
+        slider(preview, id, label, default, min, max, function() return previewPage == page end,
+            suffix, suffix == " s" and 3 or 0, hint)
+    end
+    previewField("Magazine and burst", "previewCapacity", "Magazine size", 30, 1, 200, " rounds")
+    previewField("Magazine and burst", "previewBurst", "Shots per burst", 3, 1, 20, "", "Use 1 for single shots.")
+    previewField("Magazine and burst", "previewInterval", "Within burst", 0.08, 0, 1, " s", "Gap between shots in one burst.")
+    previewField("Magazine and burst", "previewPause", "Between bursts", 0.3, 0, 5, " s", "Pause before charging the next burst.")
+    previewField("Action times", "previewEquip", "Equip time", 0.5, 0, 5, " s")
+    previewField("Action times", "previewCharge", "Charge per burst", 0, 0, 5, " s")
+    previewField("Action times", "previewReload", "Empty reload", 2, 0, 10, " s")
+    previewField("Heat", "previewHeat", "Heat per shot", 0, 0, 100, "", "Zero disables cooling pauses.")
+    previewField("Heat", "previewHeatLimit", "Overheat threshold", 100, 1, 500, "")
+    previewField("Heat", "previewCooldown", "Cooling pause", 2, 0, 15, " s",
+        "Each pause resets heat. The estimate counts pauses before the last round only.")
+    preview:AddDivider()
+    previewSummary = preview:AddLabel("", true)
+    refreshPreview()
 
     local function setControl(id, value)
         local control = toggles[id] or options[id]
@@ -2257,11 +2357,13 @@ do
     local sections = {
         Ammo = ammo, Timing = fire, Sights = optics, Accuracy = aim,
         Ballistics = rounds, Style = style, Crosshair = sight,
+        ["Reload animations"] = reloadClips, ["Other animations"] = otherClips, Preview = preview,
     }
     actions:AddDivider()
     local scope = actions:AddDropdown("gunEditSection", {
         Text = "Settings to copy or reset", Default = "Accuracy",
-        Values = {"Ammo", "Timing", "Sights", "Accuracy", "Ballistics", "Style", "Crosshair", "All sections"},
+        Values = {"Ammo", "Timing", "Sights", "Accuracy", "Ballistics", "Style", "Crosshair",
+            "Reload animations", "Other animations", "Preview", "All sections"},
     })
     savemanager:SetIgnoreIndexes({"gunEditSection"})
     local copied
@@ -2280,7 +2382,7 @@ do
         for id, value in values do
             if target[id] ~= value then
                 modified = true
-                if sectionOf[id] ~= sight then needsRefresh = true end
+                if needsWeaponRefresh(id) then needsRefresh = true end
                 target[id] = value
             end
         end
@@ -2326,7 +2428,7 @@ do
                     setControl(id, value)
                     loading = false
                     showControls()
-                    if sectionOf[id] ~= sight then schedule(true) end
+                    if needsWeaponRefresh(id) then schedule(true) end
                 end
             end
         end
