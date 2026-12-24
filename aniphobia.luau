@@ -177,19 +177,169 @@ local function controls(group, state, prefix)
     return toggle, slider, color, choice, when
 end
 
--- Autofarm preferences are UI-only. No gameplay loop is started by this tab.
+-- Autofarm
 do
     local panel = tabs.autofarm:AddLeftGroupbox("Controls")
     local settings = tabs.autofarm:AddRightGroupbox("Preferences")
+
+    -- ── Remote lookup ──────────────────────────────────────────────
+    local replicatedStorage = game:GetService("ReplicatedStorage")
+    local remotesFolder     = replicatedStorage:FindFirstChild("Remotes")
+    local inflictEvent      = remotesFolder and remotesFolder:FindFirstChild("InflictTarget")
+
+    if not inflictEvent then
+        warn("[Autofarm] InflictTarget remote not found — autofarm will not work.")
+    end
+
+    -- ── Loop state ────────────────────────────────────────────────
+    local running    = false
+    local loopThread = nil
+    local debugPrint = false
+
+    -- ── Payload builder ───────────────────────────────────────────
+    -- ClientHitSize uses the target's real head size. Diagnostic confirmed
+    -- sizes vary (2×1×1 for most, but 1.74×0.87×0.87 and 2.392×1.196×1.196
+    -- exist) — a hardcoded value would silently skip those targets.
+    local function makePayload(headSize)
+        return {
+            {
+                ChargeLevel   = 0,
+                ClientHitSize = headSize,
+                Distance      = 0.97081500291824,
+                ModuleName    = "1",
+                BulletId      = "11,32|Bullet_{87C!+ 4 C 6 - 8 3 7 3 - 4 6 5 1!1 E D E - 0 A A F 1 C A D 5 7 D 6 }"
+            },
+            {
+                ChargeLevel   = false,
+                ClientHitSize = false,
+                Distance      = false,
+                ModuleName    = false,
+                BulletId      = true
+            }
+        }
+    end
+
+    -- ── Helpers ───────────────────────────────────────────────────
+    local function findGun(name)
+        if not name then return end
+        local char = localplayer.Character
+        if char then
+            local tool = char:FindFirstChild(name)
+            if tool and tool:IsA("Tool") then return tool end
+        end
+        local bag = localplayer:FindFirstChildOfClass("Backpack")
+        if bag then
+            local tool = bag:FindFirstChild(name)
+            if tool and tool:IsA("Tool") then return tool end
+        end
+    end
+
+    local function collectTargets(range, priority)
+        local folder = workspace:FindFirstChild("Waifus")
+        if not folder then return {} end
+
+        local char     = localplayer.Character
+        local selfRoot = char and char:FindFirstChild("HumanoidRootPart")
+        local targets  = {}
+
+        for _, model in folder:GetChildren() do
+            if not model:IsA("Model") then continue end
+            local hum = model:FindFirstChildOfClass("Humanoid")
+            if not hum or hum.Health <= 0 then continue end
+            local head = model:FindFirstChild("Head")
+            if not head or not head:IsA("BasePart") then continue end
+
+            local root = model:FindFirstChild("HumanoidRootPart")
+            local dist = (selfRoot and root)
+                and (root.Position - selfRoot.Position).Magnitude
+                or math.huge
+
+            if range and range > 0 and dist > range then continue end
+
+            table.insert(targets, {
+                head     = head,
+                health   = hum.Health,
+                distance = dist,
+            })
+        end
+
+        if priority == "Lowest health" then
+            table.sort(targets, function(a, b) return a.health < b.health end)
+        elseif priority == "Highest health" then
+            table.sort(targets, function(a, b) return a.health > b.health end)
+        else
+            table.sort(targets, function(a, b) return a.distance < b.distance end)
+        end
+
+        return targets
+    end
+
+    -- ── Kill loop ─────────────────────────────────────────────────
+    local function killLoop()
+        while running do
+            local gunName  = options.autofarmGun.Value
+            local range    = options.autofarmRange.Value or 0
+            local priority = options.autofarmPriority.Value or "Nearest"
+            local interval = options.autofarmInterval.Value or 0.1
+
+            local gun = gunName and findGun(gunName)
+            if gun and inflictEvent then
+                local targets = collectTargets(range, priority)
+                for _, target in targets do
+                    if not running then break end
+                    local head = target.head
+                    if head and head.Parent then
+                        local size = head.Size
+                        -- Guard against invalid / zero sizes
+                        if not (size and size.X > 0 and size.Y > 0 and size.Z > 0) then
+                            size = Vector3.new(2, 1, 1)
+                        end
+                        if debugPrint then
+                            print(("[Autofarm] %s → %s  size=(%.2f, %.2f, %.2f)"):format(
+                                gunName, head.Parent.Name, size.X, size.Y, size.Z))
+                        end
+                        pcall(function()
+                            inflictEvent:FireServer("Gun", gun, head, makePayload(size))
+                        end)
+                    end
+                end
+            end
+
+            task.wait(interval)
+        end
+    end
+
+    -- ── Toggle (wired to the loop) ────────────────────────────────
     local toggle = panel:AddToggle("autofarmEnabled", {
         Text = "Autofarm", Default = false,
+        Callback = function(value)
+            if value then
+                if running then return end
+                if not inflictEvent then
+                    library:Notify("InflictTarget remote not found.")
+                    task.defer(function()
+                        toggles.autofarmEnabled:SetValue(false)
+                    end)
+                    return
+                end
+                running    = true
+                loopThread = task.spawn(killLoop)
+            else
+                running = false
+                if loopThread then
+                    task.cancel(loopThread)
+                    loopThread = nil
+                end
+            end
+        end,
     })
     toggle:AddKeyPicker("autofarmKey", {
         Text = "Autofarm", Default = "K", Mode = "Toggle", SyncToggleState = true,
     })
-    panel:AddLabel("Preview only. The toggle changes the menu state and performs no attacks.", true)
+    panel:AddLabel("Hits use each target's real head size for ClientHitSize.", true)
     panel:AddDivider()
 
+    -- ── Gun dropdown (unchanged) ──────────────────────────────────
     local preferred, refreshing
     local guns = panel:AddDropdown("autofarmGun", {
         Text = "Gun", Values = {}, AllowNull = true, Searchable = true,
@@ -198,6 +348,7 @@ do
         end,
     })
     local inventory = panel:AddLabel("No guns found.", true)
+
     local function refresh()
         if library.Unloaded then return end
         local names, seen = {}, {}
@@ -228,8 +379,6 @@ do
             (#names == 1 and "1 gun available" or #names .. " guns available"))
     end
 
-    -- Moving a tool between the Backpack and Character fires several signals.
-    -- Refresh once after the move, without polling or reading weapon settings.
     local queued, added, removing
     local function queueRefresh(item)
         if queued or library.Unloaded then return end
@@ -245,7 +394,7 @@ do
         if removing then removing:Disconnect() end
         local char = localplayer.Character
         if char then
-            added = char.DescendantAdded:Connect(queueRefresh)
+            added    = char.DescendantAdded:Connect(queueRefresh)
             removing = char.DescendantRemoving:Connect(queueRefresh)
         end
         queueRefresh()
@@ -256,10 +405,13 @@ do
     library:OnUnload(function()
         if added then added:Disconnect() end
         if removing then removing:Disconnect() end
+        running = false
+        if loopThread then task.cancel(loopThread) loopThread = nil end
     end)
     watchCharacter()
     refresh()
 
+    -- ── Preferences ───────────────────────────────────────────────
     settings:AddDropdown("autofarmPriority", {
         Text = "Priority", Values = {"Nearest", "Lowest health", "Highest health"}, Default = "Nearest",
     })
@@ -268,6 +420,10 @@ do
     })
     addSlider(settings, "autofarmRange", {
         Text = "Range (0 = unlimited)", Min = 0, Max = 10000, Default = 0, Rounding = 0, Suffix = " studs", Compact = true,
+    })
+    settings:AddToggle("autofarmDebug", {
+        Text = "Print fired head sizes (debug)", Default = false,
+        Callback = function(v) debugPrint = v end,
     })
     settings:AddButton("Reset preferences", function()
         options.autofarmPriority:SetValue("Nearest")
