@@ -80,6 +80,9 @@ local function parseSliderValue(slider, text)
     if not value or value ~= value or math.abs(value) == math.huge then return nil end
     local precision = 10 ^ slider.Rounding
     local maximum = slider.AllowOverflow and math.huge or slider.Max
+    if value == slider.ScaleBase and value >= slider.Min and value <= maximum then
+        return value, value
+    end
     local scaled = math.clamp(value, slider.Min, maximum) * precision
     if math.abs(scaled) == math.huge then return nil end
     return math.clamp(math.round(scaled) / precision, slider.Min, maximum), value
@@ -108,36 +111,81 @@ local function allowTypedOverflow(slider)
     end
 end
 
--- Profiles and Linoria keep percentages of the original. Convert only where
--- numbers cross the UI boundary, so changing units never edits a profile.
-local function scaleText(value, multiplier)
-    -- The sliders store tenths of a percent. Avoid subtraction noise near 1×.
-    local tenths = math.round(value * 10)
-    if multiplier then return tostring(tenths / 1000) .. "×" end
-    local delta = (tenths - 1000) / 10
-    return (delta > 0 and "+" or "") .. tostring(delta) .. "%"
+-- Keep native numbers in profiles and in the drag handler. Only format and
+-- parse relative units when the current item has a usable reference value.
+local function unitPicker(group, id, title, native)
+    local units = {mode = "Multiplier", sliders = {}}
+    local modes = {"Multiplier", "Percent change"}
+    if native then table.insert(modes, "Original units") end
+    group:AddDropdown(id, {
+        Text = title, Values = modes, Default = units.mode,
+        Tooltip = "1× keeps the original value. 2× adds 100%. Changing units leaves saved values alone.",
+        Callback = function(mode)
+            cancelEdit()
+            units.mode = mode
+            for _, control in units.sliders do control:Display() end
+        end,
+    })
+    return units
+end
+
+local function useUnits(control, units)
+    control.ScaleUnits = units
+    table.insert(units.sliders, control)
+    return control
+end
+
+local function relativeBase(slider)
+    local base = slider.ScaleBase
+    if slider.ScaleUnits and slider.ScaleUnits.mode ~= "Original units"
+        and base and base ~= 0 and math.abs(base) < math.huge then return base end
+end
+
+local function scaleText(value, base, mode, exact)
+    local precision = exact and "%.12g" or "%.6g"
+    if mode == "Multiplier" then
+        return value == 0 and "0×" or string.format(precision, value / base) .. "×"
+    end
+    local delta = (value - base) / base * 100
+    if delta == 0 then return "0%" end
+    return (delta > 0 and "+" or "") .. string.format(precision, delta) .. "%"
+end
+
+local function nativeText(control, value)
+    local base = relativeBase(control)
+    if not base then return nil end
+    local label = control.Text:gsub(" %([^()]+%)$", "")
+    return label .. "  " .. scaleText(value, base, control.ScaleUnits.mode)
+end
+
+local function entryText(slider, value)
+    local base = relativeBase(slider)
+    return base and scaleText(value, base, slider.ScaleUnits.mode, true) or tostring(value)
 end
 
 local function parseEntry(slider, text)
-    if not slider.ScaleUnits then return parseSliderValue(slider, text) end
-    local unit = slider.ScaleUnits.multiplier
+    local base = relativeBase(slider)
+    if not base then return parseSliderValue(slider, text) end
+    local multiplier = slider.ScaleUnits.mode == "Multiplier"
     text = text:lower():gsub("%s+$", ""):gsub("×$", "x"):gsub("−", "-")
     local suffix = text:sub(-1)
     if suffix == "x" or suffix == "%" then
-        unit = suffix == "x"
+        multiplier = suffix == "x"
         text = text:sub(1, -2)
     end
     local n = tonumber((text:gsub(",", ".")))
     if not n then return nil end
-    return parseSliderValue(slider, tostring(if unit then n * 100 else n + 100))
+    local factor = if multiplier then n else (n + 100) / 100
+    local value = factor * base
+    return parseSliderValue(slider, tostring(value))
 end
 
 local function editSlider(slider, bar)
     if slider.Disabled or not slider.Visible or library:MouseIsOverOpenedFrame() then return end
     cancelEdit()
-    local units = slider.ScaleUnits
+    local initial = entryText(slider, slider.Value)
     local box = create("TextBox", bar, {
-        Name = "ExactValue", Text = units and scaleText(slider.Value, units.multiplier) or tostring(slider.Value),
+        Name = "ExactValue", Text = initial,
         ClearTextOnFocus = false,
         Size = UDim2.fromScale(1, 1), BackgroundColor3 = library.MainColor,
         BorderColor3 = library.AccentColor, TextColor3 = Color3.new(1, 1, 1),
@@ -146,15 +194,16 @@ local function editSlider(slider, bar)
     editing = box
     box.FocusLost:Connect(function(enter)
         if editing ~= box then return end
-        local value, requested = parseEntry(slider, box.Text)
+        local text = box.Text
         cancelEdit()
-        if not enter or slider.Disabled or not slider.Visible then return end
+        if not enter or slider.Disabled or not slider.Visible or text == initial then return end
+        local value, requested = parseEntry(slider, text)
         if value == nil then
             library:Notify("Enter a finite number.")
             return
         end
         if requested < slider.Min or (not slider.AllowOverflow and requested > slider.Max) then
-            local limit = units and scaleText(value, units.multiplier) or value .. (slider.Suffix or "")
+            local limit = entryText(slider, value) .. (relativeBase(slider) and "" or slider.Suffix or "")
             library:Notify("Adjusted to the allowed limit of " .. limit .. ".")
         end
         slider:SetValue(value)
@@ -820,6 +869,7 @@ local meleeEditor = {profiles = {}}
 do
     local panel = tabs.melee:AddLeftGroupbox("Equipped weapon")
     local status = panel:AddLabel("Equip a melee weapon.", true)
+    local units = unitPicker(panel, "meleeScaleUnits", "Melee slider units", true)
     local pages = tabs.melee:AddRightTabbox()
     local fields, ignore = {}, {}
     local tool, config, baseline, profile
@@ -849,12 +899,19 @@ do
             local visible = enabled and supported
             if control.Visible ~= visible then control:SetVisible(visible) end
             if visible then
+                if control.Type == "Slider" then control.ScaleBase = baseline[key] end
                 local value = profile[key]
                 if type(value) ~= type(baseline[key]) then value = nil end
                 if type(value) == "number" then value = parseSliderValue(control, tostring(value)) end
                 if value == nil then value = baseline[key] end
                 if enabled and profile[key] ~= nil then config[key] = value end
-                displayProfileValue(control, value)
+                if control.Type == "Slider" then
+                    -- Equal raw values can represent different ratios after a swap.
+                    control.Value = value
+                    control:Display()
+                else
+                    displayProfileValue(control, value)
+                end
             end
         end
         syncing = false
@@ -889,12 +946,12 @@ do
             meleeEditor.save()
         end
         if max then
-            addSlider(page, id, {
+            fields[key] = useUnits(addSlider(page, id, {
                 Text = label, Default = min or 0, Min = min or 0, Max = max,
                 AllowOverflow = key ~= "criticalChance" and key ~= "bluntChance",
+                FormatDisplayValue = nativeText,
                 Rounding = decimals or 0, Compact = true, Visible = false, Callback = edit,
-            })
-            fields[key] = options[id]
+            }), units)
         else
             page:AddToggle(id, {Text = label, Default = false, Visible = false, Callback = edit})
             fields[key] = toggles[id]
@@ -1042,7 +1099,7 @@ do
             meleeEditor.save()
         end,
     })
-    panel:AddLabel("Only supported settings appear. Right-click a slider to type a value.", true)
+    panel:AddLabel("1× is this weapon’s original value. Settings starting at zero use original units. Right-click to type.", true)
     function meleeEditor.stop()
         stopped = true
         restore()
@@ -1139,6 +1196,7 @@ do
     local panel = tabs.vehicle:AddLeftGroupbox("Current vehicle")
     local tuning = tabs.vehicle:AddRightGroupbox("Tuning")
     local status = panel:AddLabel("Take a seat to tune a vehicle.", true)
+    local units = unitPicker(panel, "vehicleScaleUnits", "Vehicle slider units", true)
     local rows, bindings, ignored = {}, {}, {"vehicleSection"}
     local active, enabled, ready, stopped, syncing
     local section
@@ -1286,11 +1344,13 @@ do
         local page = active and active.sections[title]
         for i, slider in rows do
             local field = page and page.fields[page.first + i - 1]
+            slider.ScaleBase = field and field.base or nil
             if field then
                 bindings[i] = field
                 slider.Min, slider.Max, slider.Rounding = field.min, field.max, field.precision
                 slider.Text, slider.Suffix = field.label, field.suffix or ""
-                slider:SetValue(field.value)
+                slider.Value = field.value
+                slider:Display()
             end
             slider:SetVisible(field ~= nil)
         end
@@ -1424,7 +1484,7 @@ do
         end,
     })
     panel:AddLabel("Settings save by vehicle name. Leaving the seat restores the original values.", true)
-    panel:AddLabel("Curve sliders use 100% for stock performance. Right-click a slider to type.", true)
+    panel:AddLabel("1× is stock. Values starting at zero use original units. In original units, 100% is the stock curve.", true)
     section = tuning:AddDropdown("vehicleSection", {
         Text = "Category", Values = {}, Default = 1, AllowNull = false, Visible = false,
         Callback = showSection,
@@ -1432,11 +1492,12 @@ do
     for i = 1, rowCount do
         local id = "vehicleTuneRow" .. i
         table.insert(ignored, id)
-        rows[i] = addSlider(tuning, id, {
+        rows[i] = useUnits(addSlider(tuning, id, {
             Text = "Setting", Default = 0, Min = 0, Max = 1, Rounding = 2,
             Compact = true, Visible = false, DynamicLimits = true, AllowOverflow = true,
+            FormatDisplayValue = nativeText,
             Callback = function(value) editField(i, value) end,
-        })
+        }), units)
     end
     savemanager:SetIgnoreIndexes(ignored)
     local connection
@@ -1465,9 +1526,11 @@ do
     local section = tabs.guns:AddLeftTabbox()
     local ammo = section:AddTab("Ammo")
     local fire = section:AddTab("Timing")
+    local optics = section:AddTab("Sights")
     local ballistics = tabs.guns:AddLeftTabbox()
     local aim = ballistics:AddTab("Accuracy")
     local rounds = ballistics:AddTab("Ballistics")
+    local style = ballistics:AddTab("Style")
     local extras = tabs.guns:AddRightTabbox()
     local actions = extras:AddTab("Tools")
     local sight = extras:AddTab("Crosshair")
@@ -1623,6 +1686,37 @@ do
         end
     end
 
+    -- Only client view settings. Each row maps a profile slider to the
+    -- matching fields on guns that supply them, including empty variants.
+    local viewGroups = {
+        {optics, "adjustSensitivity", "Adjust aiming sensitivity", {
+            {"aimMouse", "Mouse sensitivity", {"ADSMouseSensitivity"}, 1},
+            {"scopeMotion", "Scope motion", {"ScopeSensitivity"}, 1, true},
+        }},
+        {optics, "adjustZoom", "Adjust zoom timing", {
+            {"zoomInTime", "Zoom in", {"TweenLength"}},
+            {"zoomOutTime", "Zoom out", {"TweenLengthNAD"}},
+            {"scopeWait", "Scope delay", {"ScopeDelay"}},
+        }},
+        {style, "adjustIdle", "Adjust idle animations", {
+            {"idlePlayback", "Idle speed", {"IdleAnimationSpeed", "EmptyIdleAnimationSpeed"}, 1},
+            {"aimIdlePlayback", "Aimed idle speed", {"AimIdleAnimationSpeed", "EmptyAimIdleAnimationSpeed"}, 1},
+        }},
+        {style, "adjustInspect", "Adjust inspect animation", {
+            {"inspectPlayback", "Inspect speed", {"InspectAnimationSpeed", "EmptyInspectAnimationSpeed"}, 1},
+        }},
+        {style, "adjustAimCross", "Resize aimed crosshair", {
+            {"aimCrossSize", "Aimed size", {"ADSCrossScale"}},
+        }},
+    }
+    local function hasViewChanges()
+        if weapon.customAimFov or weapon.customAimCross then return true end
+        for _, group in viewGroups do
+            if weapon[group[2]] then return true end
+        end
+        return false
+    end
+
     -- One query per group for the entire batch, not one per weapon.
     local function discover(batch, current)
         if not filtergc then return end
@@ -1641,7 +1735,7 @@ do
         end
         if current or (not cache.found.gun and (weapon.infiniteammo or weapon.instantreload or weapon.rapidfire
             or weapon.instantrev or weapon.hitscan or weapon.customspeed or weapon.nodrop
-            or weapon.customrange or weapon.nobounce)) then
+            or weapon.customrange or weapon.nobounce or hasViewChanges())) then
             if not match("gun", {"AmmoCost", "AmmoPerMag"}) then return end
             if not match("gun", {"FireRate", "MaximumFireRate"}) then return end
             mark("gun")
@@ -1756,6 +1850,18 @@ do
                 scale("ShotgunPumpinAnimationSpeed", reload, true)
             end
             if record.gun then
+                if weapon.customAimFov then put("ADSFieldOfView", weapon.aimFov) end
+                if weapon.customAimCross then put("HideCrosshair", weapon.aimCrossMode == "Hide") end
+                for _, group in viewGroups do
+                    if not weapon[group[2]] then continue end
+                    for _, row in group[4] do
+                        -- Scope motion uses a divisor in the camera calculation.
+                        local factor = weapon[row[1]] / 100
+                        if row[5] then factor = 1 / factor end
+                        if factor == 1 then continue end
+                        for _, key in row[3] do scale(key, factor) end
+                    end
+                end
                 if weapon.rapidfire then
                     if weapon.firemode == "fixed seconds" then
                         put("FireRate", weapon.firerate)
@@ -1925,6 +2031,7 @@ do
     local function sightArms() return sightEnabled() and weapon.sightStyle ~= "Dot" end
     local visibility = {
         sightColor = sightEnabled,
+        aimCrossMode = function() return weapon.customAimCross end,
         ammomode = function() return weapon.infiniteammo end,
         firemode = function() return weapon.rapidfire end,
         forceauto = function() return weapon.rapidfire end,
@@ -1977,33 +2084,23 @@ do
         return addSlider(group, key, {
             Text = label, Default = default, Min = min, Max = max, Rounding = decimals or 0,
             Compact = true, Visible = visible(), Suffix = suffix or "%",
-            Tooltip = hint, FormatDisplayValue = format, AllowOverflow = key ~= "sightOpacity",
+            Tooltip = hint, FormatDisplayValue = format, AllowOverflow = key ~= "sightOpacity" and key ~= "aimFov",
             Callback = function(value) changed(key, value, false) end,
         })
     end
 
-    local scaleUnits = {multiplier = true}
-    local scaledControls = {}
-    profileGroup:AddDropdown("gunScaleUnits", {
-        Text = "Weapon slider units", Values = {"Multiplier", "Percent change"}, Default = "Multiplier",
-        Tooltip = "Changes display and typed input for relative values across all gun profiles.",
-        Callback = function(mode)
-            cancelEdit()
-            scaleUnits.multiplier = mode == "Multiplier"
-            for _, control in scaledControls do control:Display() end
-        end,
-    })
+    local scaleUnits = unitPicker(profileGroup, "gunScaleUnits", "Weapon slider units")
     profileGroup:AddLabel("1× is unchanged. 2× is +100%. 0.5× is −50%.", true)
 
     local function scaleSlider(group, key, label, min, max, visible, hint, format)
         local function display(control, value)
-            local amount = scaleText(value, scaleUnits.multiplier)
+            local amount = scaleText(value, 100, scaleUnits.mode)
             if format then return format(control, value, amount) end
             return control.Text .. "  " .. amount
         end
         local control = slider(group, key, label, 100, min, max, visible, "%", 1, hint, display)
-        control.ScaleUnits = scaleUnits
-        table.insert(scaledControls, control)
+        control.ScaleBase = 100
+        useUnits(control, scaleUnits)
     end
     local function durationText(control, value, amount)
         return control.Text .. "  " .. amount .. (value == 0 and " (instant)" or "")
@@ -2067,6 +2164,24 @@ do
         "Enter 0 for unlimited range.", function(_, v) return v == 0 and "Unlimited range" or nil end)
     toggle(rounds, "nobounce", "Disable ricochets")
     toggle(rounds, "infinite penetration", "Infinite penetration")
+
+    optics:AddLabel("Release aim and aim again to see changes. Available effects depend on the gun.", true)
+    toggle(optics, "customAimFov", "Set field of view while aiming")
+    slider(optics, "aimFov", "Aimed view", 50, 1, 120, function() return weapon.customAimFov end,
+        "°", 1, "Smaller angles zoom in further.")
+    for _, group in viewGroups do
+        local page, key, title, rows = table.unpack(group)
+        toggle(page, key, title)
+        for _, row in rows do
+            local hint = if key == "adjustZoom" then durationHint
+                elseif row[5] then "How far the scope graphic moves with the mouse."
+                else "Relative to the gun's original setting."
+            scaleSlider(page, row[1], row[2], row[4] or 0, 200, function() return weapon[key] end, hint)
+        end
+    end
+    toggle(style, "customAimCross", "Set built-in crosshair visibility")
+    choice(style, "aimCrossMode", "While aiming", {"Hide", "Show"})
+    style:AddLabel("These settings affect the gun's own crosshair. The Crosshair tab controls a separate overlay.", true)
 
     choice(sight, "sightStyle", "Screen center crosshair", {"Off", "Cross", "Dot", "Cross + dot"})
     choice(sight, "sightColor", "Color", {"White", "Lime", "Cyan", "Pink", "Gold"})
@@ -2139,11 +2254,14 @@ do
     end
 
     -- Copy a snapshot so subsequent edits or a gun swap cannot change it.
-    local sections = {Ammo = ammo, Timing = fire, Accuracy = aim, Ballistics = rounds, Crosshair = sight}
+    local sections = {
+        Ammo = ammo, Timing = fire, Sights = optics, Accuracy = aim,
+        Ballistics = rounds, Style = style, Crosshair = sight,
+    }
     actions:AddDivider()
     local scope = actions:AddDropdown("gunEditSection", {
         Text = "Settings to copy or reset", Default = "Accuracy",
-        Values = {"Ammo", "Timing", "Accuracy", "Ballistics", "Crosshair", "All sections"},
+        Values = {"Ammo", "Timing", "Sights", "Accuracy", "Ballistics", "Style", "Crosshair", "All sections"},
     })
     savemanager:SetIgnoreIndexes({"gunEditSection"})
     local copied
