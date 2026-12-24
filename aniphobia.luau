@@ -79,15 +79,66 @@ local function parseSliderValue(slider, text)
     local value = tonumber((text:gsub(",", ".")))
     if not value or value ~= value or math.abs(value) == math.huge then return nil end
     local precision = 10 ^ slider.Rounding
-    local bounded = math.clamp(value, slider.Min, slider.Max)
-    return math.clamp(math.round(bounded * precision) / precision, slider.Min, slider.Max)
+    local maximum = slider.AllowOverflow and math.huge or slider.Max
+    local scaled = math.clamp(value, slider.Min, maximum) * precision
+    if math.abs(scaled) == math.huge then return nil end
+    return math.clamp(math.round(scaled) / precision, slider.Min, maximum), value
+end
+
+-- Keep the drag scale fixed. Linoria clamps SetValue and draws an unbounded
+-- fill, so extend the scale only while setting or displaying a larger number.
+local function allowTypedOverflow(slider)
+    slider.AllowOverflow = true
+    local display, setValue = slider.Display, slider.SetValue
+    function slider:Display()
+        local maximum = self.Max
+        self.Max = math.max(maximum, self.Value)
+        display(self)
+        self.Max = maximum
+    end
+    function slider:SetValue(raw)
+        if self.Disabled then return end
+        local value = parseSliderValue(self, tostring(raw))
+        if value == nil then return end
+        if value <= self.Max then return setValue(self, value) end
+        self.Value = value
+        self:Display()
+        library:SafeCallback(self.Callback, value)
+        library:SafeCallback(self.Changed, value)
+    end
+end
+
+-- Profiles and Linoria keep percentages of the original. Convert only where
+-- numbers cross the UI boundary, so changing units never edits a profile.
+local function scaleText(value, multiplier)
+    -- The sliders store tenths of a percent. Avoid subtraction noise near 1×.
+    local tenths = math.round(value * 10)
+    if multiplier then return tostring(tenths / 1000) .. "×" end
+    local delta = (tenths - 1000) / 10
+    return (delta > 0 and "+" or "") .. tostring(delta) .. "%"
+end
+
+local function parseEntry(slider, text)
+    if not slider.ScaleUnits then return parseSliderValue(slider, text) end
+    local unit = slider.ScaleUnits.multiplier
+    text = text:lower():gsub("%s+$", ""):gsub("×$", "x"):gsub("−", "-")
+    local suffix = text:sub(-1)
+    if suffix == "x" or suffix == "%" then
+        unit = suffix == "x"
+        text = text:sub(1, -2)
+    end
+    local n = tonumber((text:gsub(",", ".")))
+    if not n then return nil end
+    return parseSliderValue(slider, tostring(if unit then n * 100 else n + 100))
 end
 
 local function editSlider(slider, bar)
     if slider.Disabled or not slider.Visible or library:MouseIsOverOpenedFrame() then return end
     cancelEdit()
+    local units = slider.ScaleUnits
     local box = create("TextBox", bar, {
-        Name = "ExactValue", Text = tostring(slider.Value), ClearTextOnFocus = false,
+        Name = "ExactValue", Text = units and scaleText(slider.Value, units.multiplier) or tostring(slider.Value),
+        ClearTextOnFocus = false,
         Size = UDim2.fromScale(1, 1), BackgroundColor3 = library.MainColor,
         BorderColor3 = library.AccentColor, TextColor3 = Color3.new(1, 1, 1),
         Font = Enum.Font.Code, TextSize = 13, ZIndex = 30,
@@ -95,12 +146,16 @@ local function editSlider(slider, bar)
     editing = box
     box.FocusLost:Connect(function(enter)
         if editing ~= box then return end
-        local value = parseSliderValue(slider, box.Text)
+        local value, requested = parseEntry(slider, box.Text)
         cancelEdit()
         if not enter or slider.Disabled or not slider.Visible then return end
         if value == nil then
-            library:Notify("Enter a number between " .. slider.Min .. " and " .. slider.Max .. ".")
+            library:Notify("Enter a finite number.")
             return
+        end
+        if requested < slider.Min or (not slider.AllowOverflow and requested > slider.Max) then
+            local limit = units and scaleText(value, units.multiplier) or value .. (slider.Suffix or "")
+            library:Notify("Adjusted to the allowed limit of " .. limit .. ".")
         end
         slider:SetValue(value)
         library:AttemptSave()
@@ -114,10 +169,15 @@ local function addSlider(group, id, info)
     local container = group.Container
     local existing = {}
     for _, child in container:GetChildren() do existing[child] = true end
-    local limits = info.DynamicLimits and "" or (" (" .. info.Min .. " to " .. info.Max .. ")")
-    local hint = "Right-click to type a value" .. limits .. ". Press Enter to apply."
+    local hint = "Right-click to type. Enter applies, Esc cancels."
+    if info.AllowOverflow then
+        hint ..= " Typed values can exceed the drag range."
+    elseif not info.DynamicLimits then
+        hint ..= " Range " .. info.Min .. " to " .. info.Max .. "."
+    end
     info.Tooltip = info.Tooltip and (info.Tooltip .. " " .. hint) or hint
     local slider = group:AddSlider(id, info)
+    if info.AllowOverflow then allowTypedOverflow(slider) end
     for _, outer in container:GetChildren() do
         if existing[outer] or not outer:IsA("Frame") then continue end
         local bar = outer:FindFirstChildOfClass("Frame")
@@ -154,6 +214,8 @@ local function controls(group, state, prefix)
     local function slider(key, label, default, min, max, decimals, id)
         local index, args = bind(key, label, default, id)
         args.Min, args.Max, args.Rounding, args.Compact = min, max, decimals or 0, true
+        args.AllowOverflow = key == "range" or key == "limit" or key == "width"
+            or key == "textSize" or key == "barWidth" or key == "fovwidth"
         addSlider(group, index, args)
     end
     local function color(key, label, default)
@@ -771,6 +833,15 @@ do
         end
     end
 
+    local function updateEditCount()
+        local count = 0
+        for key in profile do
+            if fields[key] and fields[key].Visible then count += 1 end
+        end
+        status:SetText(tool.Name .. (count == 0 and " • Original values" or
+            (" • " .. count .. (count == 1 and " edit" or " edits"))))
+    end
+
     local function refresh()
         syncing = true
         for key, control in fields do
@@ -788,7 +859,7 @@ do
         end
         syncing = false
         if config then
-            status:SetText(tool.Name .. " • Custom settings")
+            updateEditCount()
         elseif tool and not enabled then
             status:SetText(tool.Name .. " • Original settings")
         elseif not tool or not enabled then
@@ -797,7 +868,8 @@ do
     end
 
     panel:AddToggle("customMelee", {
-        Text = "Customize melee weapons", Default = false,
+        Text = "Use per-weapon settings", Default = false,
+        Tooltip = "Turning this off restores the original values and keeps saved edits.",
         Callback = function(value)
             enabled = value
             meleeEditor.select(tool, true, true)
@@ -809,14 +881,17 @@ do
         table.insert(ignore, id)
         local function edit(value)
             if syncing or not enabled or not config or type(value) ~= type(baseline[key]) then return end
+            local hadEdit = profile[key] ~= nil
             config[key] = value
             if value == baseline[key] then profile[key] = nil else profile[key] = value end
+            if hadEdit ~= (profile[key] ~= nil) then updateEditCount() end
             meleeEditor.profiles[tool.Name] = profile
             meleeEditor.save()
         end
         if max then
             addSlider(page, id, {
                 Text = label, Default = min or 0, Min = min or 0, Max = max,
+                AllowOverflow = key ~= "criticalChance" and key ~= "bluntChance",
                 Rounding = decimals or 0, Compact = true, Visible = false, Callback = edit,
             })
             fields[key] = options[id]
@@ -828,9 +903,9 @@ do
 
     local strike = pages:AddTab("Strike")
     field(strike, "canMelee", "Allow melee attacks")
-    field(strike, "meleeAutomatic", "Hold to swing")
-    field(strike, "damage", "Damage", 1000)
-    field(strike, "meleeCooldown", "Swing interval (s)", 10, 2)
+    field(strike, "meleeAutomatic", "Repeat swings while held")
+    field(strike, "damage", "Base damage", 1000)
+    field(strike, "meleeCooldown", "Between swings (s)", 10, 2)
     field(strike, "meleeRange", "Reach (studs)", 100, 1)
     field(strike, "meleeHitLimit", "Targets per swing", 50)
     field(strike, "knockback", "Knockback", 100, 1)
@@ -839,10 +914,10 @@ do
     local effects = pages:AddTab("Effects")
     field(effects, "lifesteal", "Life steal", 100, 1)
     field(effects, "critical", "Critical hits")
-    field(effects, "criticalChance", "Critical chance", 100, 1)
-    field(effects, "criticalMultiplier", "Critical multiplier", 10, 2)
+    field(effects, "criticalChance", "Critical chance (%)", 100, 1)
+    field(effects, "criticalMultiplier", "Critical damage (×)", 10, 2)
     field(effects, "blunt", "Blunt effect")
-    field(effects, "bluntChance", "Blunt chance", 100, 1)
+    field(effects, "bluntChance", "Blunt chance (%)", 100, 1)
     field(effects, "bluntTime", "Blunt duration (s)", 30, 2)
 
     local guard = pages:AddTab("Guard")
@@ -857,7 +932,7 @@ do
     field(throwing, "throwVelocity", "Throw speed (studs/s)", 1000)
     field(throwing, "throwCooldown", "Throw cooldown (s)", 30, 2)
     field(throwing, "refillTime", "Refill time (s)", 60, 2)
-    field(throwing, "lifetime", "Lifetime (s)", 60, 2)
+    field(throwing, "lifetime", "Time until despawn (s)", 60, 2)
 
     local blast = pages:AddTab("Blast")
     field(blast, "explosive", "Enable explosions")
@@ -955,7 +1030,7 @@ do
         attach(force == true)
     end
 
-    panel:AddButton("Refresh weapon", function() meleeEditor.select(tool, true) end)
+    panel:AddButton("Refresh equipped weapon", function() meleeEditor.select(tool, true) end)
     panel:AddButton({
         Text = "Reset this weapon", DoubleClick = true,
         Func = function()
@@ -967,7 +1042,7 @@ do
             meleeEditor.save()
         end,
     })
-    panel:AddLabel("Edits save per weapon. Only supported fields appear.", true)
+    panel:AddLabel("Only supported settings appear. Right-click a slider to type a value.", true)
     function meleeEditor.stop()
         stopped = true
         restore()
@@ -1205,6 +1280,7 @@ do
     end
 
     local function showSection(title)
+        cancelEdit()
         syncing = true
         table.clear(bindings)
         local page = active and active.sections[title]
@@ -1221,8 +1297,12 @@ do
         syncing = false
     end
 
+    local function validNumber(field, value)
+        return type(value) == "number" and value >= field.min and value < math.huge
+    end
+
     local function validValue(state, field, value)
-        if type(value) ~= "number" or not (value >= field.min and value <= field.max) then return false end
+        if not validNumber(field, value) then return false end
         local fields = state.fields
         if field.id == "SpringMinLength" and fields.SpringMaxLength then
             return value <= fields.SpringMaxLength.value
@@ -1259,7 +1339,7 @@ do
         local function desired(field)
             if not field then return end
             local value = profile[field.id]
-            if type(value) == "number" and value >= field.min and value <= field.max then return value end
+            if validNumber(field, value) then return value end
             return field.base
         end
         local validPair = not low or not high or desired(low) <= desired(high)
@@ -1354,7 +1434,7 @@ do
         table.insert(ignored, id)
         rows[i] = addSlider(tuning, id, {
             Text = "Setting", Default = 0, Min = 0, Max = 1, Rounding = 2,
-            Compact = true, Visible = false, DynamicLimits = true,
+            Compact = true, Visible = false, DynamicLimits = true, AllowOverflow = true,
             Callback = function(value) editField(i, value) end,
         })
     end
@@ -1384,10 +1464,14 @@ end
 do
     local section = tabs.guns:AddLeftTabbox()
     local ammo = section:AddTab("Ammo")
-    local fire = section:AddTab("Fire rate")
+    local fire = section:AddTab("Timing")
     local ballistics = tabs.guns:AddLeftTabbox()
     local aim = ballistics:AddTab("Accuracy")
-    local rounds = ballistics:AddTab("Bullets")
+    local rounds = ballistics:AddTab("Ballistics")
+    local extras = tabs.guns:AddRightTabbox()
+    local actions = extras:AddTab("Tools")
+    local sight = extras:AddTab("Crosshair")
+    local sectionOf = {}
     local toolCache = setmetatable({}, {__mode = "k"})
     local cache, records = nil, {}
     local snapshots = setmetatable({}, {__mode = "k"})
@@ -1403,15 +1487,18 @@ do
     local path = "aniphobia/weapon-profiles.json"
     local json = game:GetService("HttpService")
     local dirty, writable, saveSerial = false, true, 0
+    local function displayName(name)
+        return (name:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+    end
     local function updateStatus()
-        local name = profileKey and profileKey:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
-        status:SetText(name and ("Equipped • " .. name) or "Shared weapon defaults")
+        local name = profileKey and displayName(profileKey)
+        status:SetText(name and ("Editing • " .. name) or "Editing • Shared defaults")
         if not writable then
             storage:SetText("Session only. Profile storage unavailable.")
         elseif name and profiles[profileKey] then
             storage:SetText(dirty and "Saving profiles…" or "Custom profile • Saved")
         else
-            storage:SetText(name and "Shared defaults • Edits create a profile." or "Equip a gun to edit its profile.")
+            storage:SetText(name and "Using shared values. The first edit saves a profile." or "Equip a gun to edit just that gun. Save shared values in Configs.")
         end
     end
 
@@ -1802,7 +1889,42 @@ do
         end)
     end
 
+    -- A stationary, screen-centered overlay. No per-frame work or targeting.
+    local palette = {
+        White = Color3.new(1, 1, 1), Lime = Color3.fromRGB(150, 255, 80),
+        Cyan = Color3.fromRGB(77, 229, 255), Pink = Color3.fromRGB(255, 113, 185),
+        Gold = Color3.fromRGB(255, 210, 79),
+    }
+    local reticle = create("Frame", overlay, {
+        Name = "WeaponCrosshair", BackgroundTransparency = 1, Visible = false,
+        Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(0, 0), ZIndex = 6,
+    })
+    local parts = {}
+    for i = 1, 5 do
+        parts[i] = create("Frame", reticle, {
+            AnchorPoint = Vector2.new(0.5, 0.5), BorderSizePixel = 0, ZIndex = 6,
+        })
+    end
+    local function drawSight()
+        local style = weapon.sightStyle
+        reticle.Visible = equipped ~= nil and style ~= "Off"
+        if not reticle.Visible then return end
+        local length, width = weapon.sightLength, weapon.sightWidth
+        local offset = weapon.sightGap + length / 2
+        for i, part in parts do
+            local dot, horizontal = i == 5, i <= 2
+            part.Visible = if dot then style ~= "Cross" else style ~= "Dot"
+            part.BackgroundColor3 = palette[weapon.sightColor]
+            part.BackgroundTransparency = 1 - weapon.sightOpacity / 100
+            local delta = if i % 2 == 0 then offset else -offset
+            part.Position = UDim2.fromOffset(horizontal and delta or 0, (not horizontal and not dot) and delta or 0)
+            part.Size = UDim2.fromOffset(horizontal and length or width, (horizontal or dot) and width or length)
+        end
+    end
+    local function sightEnabled() return weapon.sightStyle ~= "Off" end
+    local function sightArms() return sightEnabled() and weapon.sightStyle ~= "Dot" end
     local visibility = {
+        sightColor = sightEnabled,
         ammomode = function() return weapon.infiniteammo end,
         firemode = function() return weapon.rapidfire end,
         forceauto = function() return weapon.rapidfire end,
@@ -1816,89 +1938,150 @@ do
             local visible = condition()
             if control and control.Visible ~= visible then control:SetVisible(visible) end
         end
+        drawSight()
     end
     local function changed(key, value, scan)
         if weapon[key] == value then return end
         weapon[key] = value
         if not initialized or loading then return end
         onChange(key, value)
+        if sectionOf[key] == sight then
+            if key == "sightStyle" then showControls() else drawSight() end
+            return
+        end
         if not visibility[key] or toggles[key] or key == "firemode" then showControls() end
         schedule(scan)
     end
-    local function toggle(group, key, label, default, modifier)
+    local function toggle(group, key, label, default, modifier, hint)
+        sectionOf[key] = group
         weapon[key] = default or false
         if not modifier then table.insert(activeKeys, key) end
         group:AddToggle(key, {
-            Text = label, Default = weapon[key],
+            Text = label, Default = weapon[key], Tooltip = hint,
             Callback = function(value) changed(key, value, value and not modifier) end,
         })
     end
-    local function choice(group, key, label, values)
+    local function choice(group, key, label, values, names)
+        sectionOf[key] = group
         weapon[key] = values[1]
         group:AddDropdown(key, {
             Text = label, Default = values[1], Values = values, Multi = false,
+            FormatDisplayValue = names and function(value) return names[value] or value end,
             Callback = function(value) changed(key, value, false) end,
         })
     end
-    local function slider(group, key, label, default, min, max, visible, suffix, decimals)
+    local function slider(group, key, label, default, min, max, visible, suffix, decimals, hint, format)
+        sectionOf[key] = group
         weapon[key] = default
         visibility[key] = visible
-        addSlider(group, key, {
+        return addSlider(group, key, {
             Text = label, Default = default, Min = min, Max = max, Rounding = decimals or 0,
             Compact = true, Visible = visible(), Suffix = suffix or "%",
+            Tooltip = hint, FormatDisplayValue = format, AllowOverflow = key ~= "sightOpacity",
             Callback = function(value) changed(key, value, false) end,
         })
     end
 
-    toggle(ammo, "infiniteammo", "Infinite ammo")
-    choice(ammo, "ammomode", "Unlimited ammo applies to", {"both", "magazine", "reserve"})
+    local scaleUnits = {multiplier = true}
+    local scaledControls = {}
+    profileGroup:AddDropdown("gunScaleUnits", {
+        Text = "Weapon slider units", Values = {"Multiplier", "Percent change"}, Default = "Multiplier",
+        Tooltip = "Changes display and typed input for relative values across all gun profiles.",
+        Callback = function(mode)
+            cancelEdit()
+            scaleUnits.multiplier = mode == "Multiplier"
+            for _, control in scaledControls do control:Display() end
+        end,
+    })
+    profileGroup:AddLabel("1× is unchanged. 2× is +100%. 0.5× is −50%.", true)
+
+    local function scaleSlider(group, key, label, min, max, visible, hint, format)
+        local function display(control, value)
+            local amount = scaleText(value, scaleUnits.multiplier)
+            if format then return format(control, value, amount) end
+            return control.Text .. "  " .. amount
+        end
+        local control = slider(group, key, label, 100, min, max, visible, "%", 1, hint, display)
+        control.ScaleUnits = scaleUnits
+        table.insert(scaledControls, control)
+    end
+    local function durationText(control, value, amount)
+        return control.Text .. "  " .. amount .. (value == 0 and " (instant)" or "")
+    end
+    local durationHint = "0.5× (−50%) takes half as long. 0× (−100%) is instant."
+    local scaleHint = "0× (−100%) removes the effect. 1.5× (+50%) increases it by half."
+    toggle(ammo, "infiniteammo", "Unlimited ammo")
+    choice(ammo, "ammomode", "Keep full", {"both", "magazine", "reserve"}, {
+        both = "Magazine and reserve", magazine = "Magazine only", reserve = "Reserve only",
+    })
     ammo:AddDivider()
-    toggle(ammo, "instantreload", "Override reload time")
-    slider(ammo, "reloadpercent", "Reload time (0 = instant)", 0, 0, 100, function() return weapon.instantreload end)
+    toggle(ammo, "instantreload", "Adjust reload time")
+    scaleSlider(ammo, "reloadpercent", "Reload time", 0, 200, function() return weapon.instantreload end,
+        durationHint, durationText)
     ammo:AddDivider()
     toggle(ammo, "runwithgun", "Shoot while sprinting")
 
-    toggle(fire, "rapidfire", "Override fire rate")
-    choice(fire, "firemode", "Shot interval mode", {"fixed seconds", "% of original"})
-    slider(fire, "firerate", "Time between shots", 0.015, 0, 1, function()
+    toggle(fire, "rapidfire", "Adjust time between shots")
+    choice(fire, "firemode", "Set the interval using", {"fixed seconds", "% of original"}, {
+        ["fixed seconds"] = "Seconds between shots", ["% of original"] = "Relative to original",
+    })
+    slider(fire, "firerate", "Shot interval", 0.015, 0, 1, function()
         return weapon.rapidfire and weapon.firemode == "fixed seconds"
-    end, " s", 3)
-    slider(fire, "firepercent", "Shot interval (50% = 2×)", 50, 1, 200, function()
+    end, " s", 3, "Shorter intervals mean faster fire. RPM is the theoretical rate before other delays.",
+        function(_, v)
+            if v == 0 then return "No shot interval" end
+            return string.format("%.3f s  •  %.0f RPM", v, 60 / v)
+        end)
+    scaleSlider(fire, "firepercent", "Shot interval", 1, 200, function()
         return weapon.rapidfire and weapon.firemode == "% of original"
-    end)
-    toggle(fire, "forceauto", "Force automatic fire", true, true)
-    toggle(fire, "skipdelays", "Skip charge and firing delays", true, true)
+    end, "A shorter interval means faster fire. Halving the interval doubles the rate.",
+        function(_, v, amount) return string.format("%s interval  •  %.3g× rate", amount, 100 / v) end)
+    toggle(fire, "forceauto", "Hold to fire continuously", true, true)
+    toggle(fire, "skipdelays", "Skip charge and shot delays", true, true,
+        "Also affects pump actions and beam startup or shutdown delays.")
     fire:AddDivider()
-    toggle(fire, "instantrev", "Override minigun spin-up")
-    slider(fire, "revpercent", "Spin-up time (0 = instant)", 0, 0, 100, function() return weapon.instantrev end)
+    toggle(fire, "instantrev", "Adjust minigun spin-up")
+    scaleSlider(fire, "revpercent", "Spin-up time", 0, 200, function() return weapon.instantrev end,
+        durationHint, durationText)
 
-    toggle(aim, "no recoil", "Reduce recoil")
-    slider(aim, "recoilpercent", "Recoil remaining", 0, 0, 100, function() return weapon["no recoil"] end)
-    toggle(aim, "no spread", "Reduce bullet spread")
-    slider(aim, "spreadpercent", "Spread remaining", 0, 0, 100, function() return weapon["no spread"] end)
-    toggle(aim, "scopesway", "Reduce scope sway")
-    slider(aim, "swaypercent", "Scope sway remaining", 0, 0, 100, function() return weapon.scopesway end)
+    aim:AddLabel("0× (−100%) turns the effect off.", true)
+    toggle(aim, "no recoil", "Adjust recoil")
+    scaleSlider(aim, "recoilpercent", "Recoil strength", 0, 200, function() return weapon["no recoil"] end, scaleHint)
+    toggle(aim, "no spread", "Adjust bullet spread")
+    scaleSlider(aim, "spreadpercent", "Bullet spread", 0, 200, function() return weapon["no spread"] end, scaleHint)
+    toggle(aim, "scopesway", "Adjust scope sway")
+    scaleSlider(aim, "swaypercent", "Sway speed", 0, 200, function() return weapon.scopesway end, scaleHint)
 
-    toggle(rounds, "hitscan", "Hitscan (instant, no drop)")
-    toggle(rounds, "customspeed", "Override bullet speed")
-    slider(rounds, "speedpercent", "Bullet speed", 200, 10, 1000, function()
+    toggle(rounds, "hitscan", "Instant travel (hitscan)", false, false,
+        "Disables bullet travel time and drop. Turn this off to edit speed and gravity again.")
+    toggle(rounds, "customspeed", "Adjust bullet speed")
+    scaleSlider(rounds, "speedpercent", "Bullet speed", 10, 1000, function()
         return weapon.customspeed and not weapon.hitscan
-    end)
-    toggle(rounds, "nodrop", "Reduce bullet drop")
-    slider(rounds, "gravitypercent", "Gravity remaining", 0, 0, 100, function()
+    end, "2× (+100%) doubles the original speed.")
+    toggle(rounds, "nodrop", "Adjust bullet drop")
+    scaleSlider(rounds, "gravitypercent", "Bullet gravity", 0, 200, function()
         return weapon.nodrop and not weapon.hitscan
-    end)
-    toggle(rounds, "customrange", "Override bullet range")
-    slider(rounds, "gunrange", "Range (0 = unlimited)", 0, 0, 50000, function() return weapon.customrange end, " studs")
+    end, scaleHint)
+    toggle(rounds, "customrange", "Set maximum distance")
+    slider(rounds, "gunrange", "Range", 0, 0, 50000, function() return weapon.customrange end, " studs", 0,
+        "Enter 0 for unlimited range.", function(_, v) return v == 0 and "Unlimited range" or nil end)
     toggle(rounds, "nobounce", "Disable ricochets")
     toggle(rounds, "infinite penetration", "Infinite penetration")
+
+    choice(sight, "sightStyle", "Screen center crosshair", {"Off", "Cross", "Dot", "Cross + dot"})
+    choice(sight, "sightColor", "Color", {"White", "Lime", "Cyan", "Pink", "Gold"})
+    slider(sight, "sightLength", "Arm length", 7, 1, 30, sightArms, " px")
+    slider(sight, "sightGap", "Center gap", 4, 0, 30, sightArms, " px")
+    slider(sight, "sightWidth", "Thickness", 2, 1, 10, sightEnabled, " px")
+    slider(sight, "sightOpacity", "Opacity", 100, 0, 100, sightEnabled)
+    sight:AddLabel("Shown while a gun is equipped. Each gun can use its own style.", true)
 
     local function setControl(id, value)
         local control = toggles[id] or options[id]
         control:SetValue(value)
     end
-    ammo:AddDivider()
-    ammo:AddButton("Apply classic gun preset", function()
+    local factory = table.clone(weapon)
+    local function applyClassicPreset()
         setControl("ammomode", "both")
         setControl("firemode", "% of original")
         setControl("firepercent", 50)
@@ -1911,12 +2094,16 @@ do
             "no spread", "scopesway", "hitscan", "customrange", "nobounce"} do
             setControl(id, true)
         end
-    end)
-    ammo:AddButton("Disable weapon changes", function()
+    end
+    actions:AddButton({
+        Text = "Apply classic preset", DoubleClick = true, Func = applyClassicPreset,
+        Tooltip = "Sets unlimited ammo and range, instant reload, spin-up and travel, half the shot interval, and no recoil, spread, sway or ricochets.",
+    })
+    actions:AddButton("Turn off gun overrides", function()
         for _, id in activeKeys do setControl(id, false) end
     end)
-    ammo:AddButton("Refresh weapon settings", function()
-        if not equipped then return end
+    actions:AddButton("Refresh equipped gun", function()
+        if not equipped then library:Notify("Equip a gun first.") return end
         equipSerial += 1
         applyAll(true)
         cache = newCache()
@@ -1951,6 +2138,56 @@ do
         end
     end
 
+    -- Copy a snapshot so subsequent edits or a gun swap cannot change it.
+    local sections = {Ammo = ammo, Timing = fire, Accuracy = aim, Ballistics = rounds, Crosshair = sight}
+    actions:AddDivider()
+    local scope = actions:AddDropdown("gunEditSection", {
+        Text = "Settings to copy or reset", Default = "Accuracy",
+        Values = {"Ammo", "Timing", "Accuracy", "Ballistics", "Crosshair", "All sections"},
+    })
+    savemanager:SetIgnoreIndexes({"gunEditSection"})
+    local copied
+    local clipboard = actions:AddLabel("Copy settings, equip another gun, then paste.", true)
+    local function sectionValues(name, source)
+        local values = {}
+        for id, group in sectionOf do
+            if name == "All sections" or group == sections[name] then values[id] = source[id] end
+        end
+        return values
+    end
+    local function applySection(values)
+        if not initialized then return end
+        local target = profileKey and table.clone(weapon) or defaults
+        local modified, needsRefresh = false, false
+        for id, value in values do
+            if target[id] ~= value then
+                modified = true
+                if sectionOf[id] ~= sight then needsRefresh = true end
+                target[id] = value
+            end
+        end
+        if not modified then library:Notify("These settings already match.") return end
+        if profileKey then
+            profiles[profileKey] = target
+            saveSoon()
+        end
+        loadSelection()
+        if needsRefresh then schedule(true) end
+    end
+    actions:AddButton("Copy selected settings", function()
+        copied = sectionValues(scope.Value, weapon)
+        local source = profileKey or "Shared defaults"
+        clipboard:SetText("Copied " .. scope.Value .. " • " .. displayName(source))
+    end)
+    actions:AddButton({Text = "Paste copied settings", DoubleClick = true, Func = function()
+        if not copied then library:Notify("Copy settings first.") return end
+        applySection(copied)
+    end})
+    actions:AddButton({Text = "Reset selected settings", DoubleClick = true, Func = function()
+        applySection(sectionValues(scope.Value, profileKey and defaults or factory))
+    end})
+    actions:AddLabel("Reset uses shared values for a gun and original menu values for shared settings.", true)
+
     -- Hub configs read and write the shared defaults. Loading one while holding
     -- a customized gun must not overwrite that gun's saved settings.
     local function separateHubDefaults()
@@ -1971,13 +2208,13 @@ do
                     setControl(id, value)
                     loading = false
                     showControls()
-                    schedule(true)
+                    if sectionOf[id] ~= sight then schedule(true) end
                 end
             end
         end
     end
 
-    profileGroup:AddButton("Save equipped profile", function()
+    profileGroup:AddButton("Save equipped gun now", function()
         if not profileKey then library:Notify("Equip a gun first.") return end
         profiles[profileKey] = table.clone(weapon)
         dirty = true
@@ -1985,7 +2222,7 @@ do
         updateStatus()
     end)
     profileGroup:AddButton({
-        Text = "Reset gun to shared defaults", DoubleClick = true,
+        Text = "Remove equipped gun profile", DoubleClick = true,
         Func = function()
             if not profileKey then library:Notify("Equip a gun first.") return end
             profiles[profileKey] = nil
@@ -1994,7 +2231,7 @@ do
             schedule(true)
         end,
     })
-    profileGroup:AddLabel("Right-click a slider to type. Enter applies, Esc cancels.", true)
+    profileGroup:AddLabel("Right-click to type past the drag limit. Use the selected units or type 1.5x or +50%. Enter applies, Esc cancels.", true)
 
     -- Collect new clients once, including tools added after loading. Returning
     -- an already cached weapon to the backpack does not launch another scan.
@@ -2474,6 +2711,7 @@ do
         end
     })
     addSlider(movement, 'walkspeed',{
+        AllowOverflow = true,
         Min = 1,
         Max = 500,
         Rounding = 0,
@@ -2511,6 +2749,7 @@ do
         end
     })
     addSlider(movement, 'jumppower',{
+        AllowOverflow = true,
         Min = 1,
         Max = 350,
         Rounding = 0,
@@ -3089,6 +3328,7 @@ do
     })
 
     addSlider(worldvisuals, 'Brightness',{
+        AllowOverflow = true,
         Min = 0,
         Max = 10,
         Rounding = 1,
@@ -3121,6 +3361,7 @@ do
     })
 
     addSlider(worldvisuals, 'FogStart',{ -- game uses culling so doesnt rlly make a difference
+        AllowOverflow = true,
         Min = 0,
         Max = 9999,
         Rounding = 0,
@@ -3133,6 +3374,7 @@ do
     })
 
     addSlider(worldvisuals, 'FogEnd',{
+        AllowOverflow = true,
         Min = 0,
         Max = 9999,
         Rounding = 0,
